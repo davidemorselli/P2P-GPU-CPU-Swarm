@@ -1,47 +1,120 @@
-# GPU-Swarm
+# P2P GPU/CPU Swarm (`GPU-Swarm`)
 
-Peer-to-peer distributed LLM inference software inspired by eMule & BitTorrent.
+Peer-to-peer distributed LLM inference software inspired by eMule & BitTorrent — built in Rust (`rust-libp2p`), Tauri v2, and `llama.cpp`.
+
+Share GPU VRAM or **idle CPU threads** across your machines to run quantized GGUF models with serverless discovery, BLAKE3-verified shard caching, and real split-layer `llama.cpp` inference.
+
+---
+
+## Downloads (Latest Release: `v0.1.1`)
+
+Pre-built packages are available on the [Releases page](https://github.com/davidemorselli/P2P-GPU-CPU-Swarm/releases/latest):
+
+| Platform | File | Notes |
+| :--- | :--- | :--- |
+| **Linux Desktop** (Ubuntu 22.04+ / Mint 21+) | `GPU-Swarm_0.1.1_amd64.deb` | Install with `sudo apt install ./GPU-Swarm_0.1.1_amd64.deb` |
+| **Linux Self-Contained Worker** (Ubuntu 20.04+ / x86_64) | `gpu-swarm-worker-linux-x86_64-v0.1.1.tar.gz` | Includes static `swarm-cli`, `llama-layer-split`, shared libs, and `start-worker.sh` |
+| **Windows Desktop** (Windows 10/11) | `GPU-Swarm_0.1.1_x64-setup.exe` | NSIS installer (unsigned; SmartScreen may prompt) |
+| **Windows CLI Worker** | `swarm-cli-v0.1.1.exe` | Headless P2P worker |
+
+---
+
+## Deploying a Discoverable Client
+
+Every node listens on fixed default TCP port **`41777`** (falling back automatically to a random port if `41777` is already in use) and uses **private swarm key `local-dev-swarm`** by default. Two nodes must share the **same swarm mode / key** to discover each other.
+
+### Option 1 — Same Wi-Fi / LAN (Zero Configuration)
+`mDNS` is enabled automatically. Just start the app or worker on both machines:
+- **Desktop GUI:** launch `GPU-Swarm`
+- **Linux CLI worker:**
+  ```bash
+  tar xzf gpu-swarm-worker-linux-x86_64-v0.1.1.tar.gz
+  cd gpu-swarm-worker-linux-x86_64
+  ./start-worker.sh --name worker-1 --auto-layers --total 24
+  ```
+Peers on the same local network appear in **Swarm & Peers** automatically within seconds.
+
+### Option 2 — Across Firewalls / Different Networks (Recommended: Tailscale Auto-Discovery)
+If your machines are on different networks or behind strict firewalls where random TCP ports are blocked:
+1. Install and sign into [Tailscale](https://tailscale.com) on each machine.
+2. Start **GPU-Swarm** or **`start-worker.sh`** on both machines — **no address copy-pasting needed**:
+   - Every node runs `tailscale status --json` on startup and every 30 seconds.
+   - It automatically dials every online IPv4 Tailscale peer on port **`41777`**, completes the `libp2p` Noise handshake, and exchanges Kademlia DHT records.
+3. Make sure your OS firewall (if enabled) allows TCP port **`41777`** on the `tailscale0` interface.
+
+### Option 3 — Direct Bootstrap (`--dial`) or Public Relay (`--relay-server`)
+- **Manual bootstrap:** Copy a peer's listening multiaddr from its logs or **Swarm & Peers** tab and either paste it into **Connect Peer** in the GUI or pass `--dial`:
+  ```bash
+  ./start-worker.sh --name worker-2 --auto-layers --total 24 \
+    --dial /ip4/<PEER_IP>/tcp/41777/p2p/<PEER_ID>
+  ```
+- **Relay server mode** (for public/internet swarms where neither peer has an open port): run one always-on node on a server with a single open TCP port:
+  ```bash
+  ./start-worker.sh --name relay --relay-server --port 41777
+  ```
+  Other peers dial that relay multiaddr to join the Kademlia DHT and use `DCUtR` hole-punching / relay traversal.
+
+---
+
+## Deploying Model Weights on Workers
+
+- **Automatic Ollama detection:** Install [Ollama](https://ollama.com) and pull the model (e.g., `ollama pull qwen2.5:0.5b` or `ollama pull llama3.2:latest`). `GPU-Swarm` and `swarm-cli` automatically discover local Ollama GGUF blobs in `/usr/share/ollama/.ollama/models` and `~/.ollama/models`.
+- **Layer count reference (`--total`):**
+  - `qwen2.5:0.5b` → `--total 24`
+  - `llama3.2:latest` → `--total 28`
+- **Auto layer assignment (`--auto-layers`):** waits briefly for DHT discovery, then claims the least-replicated contiguous slice that fits the node's `max_memory_mib` budget and queues BLAKE3-verified shard sync from connected peers.
+
+### Common `swarm-cli` Flags
+| Flag | Description |
+| :--- | :--- |
+| `--name <NAME>` | Display nickname in **Swarm & Peers** |
+| `--port <PORT>` | Listen TCP port (default: `41777`) |
+| `--layers <START-END>` | Host a specific inclusive layer range (e.g. `0-13`) |
+| `--auto-layers` | Automatically claim the least-covered layer range |
+| `--total <N>` | Total layers in the target model |
+| `--cpu-only` | Force adaptive CPU-idle mode |
+| `--cpu-threads <N>` | Max CPU threads to allocate |
+| `--swarm-key <KEY>` | Private swarm invite key (default: `local-dev-swarm`) |
+| `--public` | Join the open public swarm *(entry/exit peers see prompts/outputs)* |
+| `--relay-server` | Act as a `libp2p` circuit relay server |
+| `--dial <MULTIADDR>` | Bootstrap peer address to dial on startup |
+| `--prompt "<TEXT>"` | Run a prompt through the pipeline after discovery |
+
+---
+
+## Firewall & Troubleshooting Checklist
+- **Peers don't see each other:**
+  - Verify both nodes use the **same swarm mode and key** (Private `local-dev-swarm` vs. Public).
+  - Verify TCP port **`41777`** is reachable (on Tailscale: `tailscale ping <remote-ip>`).
+  - Check that `tailscale status` shows both machines online and in the same tailnet.
+- **Dead peers / `Connection refused`:** unreachable peers are automatically pruned from `known_peers` and the Kademlia routing table after `Connection refused`, 2 failed dials, or a 45s stale TTL.
+- **Ubuntu 20.04 compatibility:** `swarm-cli` is statically linked (`musl`) and runs on Ubuntu 20.04+ and any x86_64 Linux distro. The Desktop `.deb` requires Ubuntu 22.04+ / Linux Mint 21+ (`glibc >= 2.34` and `libwebkit2gtk-4.1-0`).
+
+---
 
 ## Architecture
-- **`crates/swarm-core`**: Rust P2P engine powered by `rust-libp2p` (Kademlia DHT, Noise transport encryption, Yamux, mDNS, AutoNAT, Relay, DCUtR), BLAKE3 content-addressed model shard chunking, and pipeline-parallel layer routing with a stub `llama.cpp` execution engine.
-- **`bins/swarm-cli`**: Headless CLI node for testing multi-peer pipelines locally or running headless GPU workers.
-- **`src-tauri/` + `ui/`**: Tauri v2 desktop app with Swarm & Peers view, built-in Chat, Model Shards view, and GPU/VRAM sharing sliders (zero-build frontend).
+- **`crates/swarm-core`**: `rust-libp2p` networking (Kademlia DHT, Noise, Yamux, mDNS, AutoNAT, Relay, DCUtR), Tailscale auto-discovery, dead-peer pruning, pure-Rust GGUF v2/v3 layer slicer, persistent BLAKE3 shard store, and `llama-layer-split --serve` warm worker integration (`GSL2` FP16 activations + Flash Attention).
+- **`bins/swarm-cli`**: Headless P2P worker and relay server CLI.
+- **`src-tauri/` + `ui/`**: Zero-build Tauri v2 desktop GUI with Swarm & Peers table, multi-turn Swarm Chat, Model Shards view, and adaptive GPU/CPU-idle sharing sliders.
 
-## Prerequisites (Linux Mint / Ubuntu)
+## Building from Source & Testing
 
-1. **Install Rust (`rustup`)**:
-   ```bash
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   source "$HOME/.cargo/env"
-   ```
-
-2. **Install Tauri v2 Linux system libraries** (required only for the desktop GUI; `swarm-core` and `swarm-cli` only need Rust):
-   ```bash
-   sudo apt update && sudo apt install -y \
-     build-essential curl wget file pkg-config libssl-dev \
-     libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
-   ```
-
-## Quick Start
-
-### 1. Run Unit Tests
+### Prerequisites (Ubuntu 22.04+ / Linux Mint 21+)
 ```bash
-cargo test -p swarm-core
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+
+sudo apt update && sudo apt install -y \
+  build-essential curl wget file pkg-config libssl-dev \
+  libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
 ```
 
-### 2. Test a 2-Peer Distributed Pipeline (CLI)
-In **Terminal 1** (Peer A hosting layers `0..=15`):
+### Run Tests
 ```bash
-cargo run -p swarm-cli -- --name peer-a --layers 0-15 --total 32
-```
-Copy the printed `/ip4/127.0.0.1/tcp/<PORT>/p2p/<PEER_ID>` address, then in **Terminal 2** (Peer B hosting layers `16..=31`):
-```bash
-cargo run -p swarm-cli -- --name peer-b --layers 16-31 --total 32 \
-  --dial /ip4/127.0.0.1/tcp/<PORT>/p2p/<PEER_ID> \
-  --prompt "Explain P2P GPU sharing"
+cargo test -p swarm-core -- --test-threads=1
 ```
 
-### 3. Run the Desktop GUI (Tauri)
+### Run the Desktop GUI (Dev)
 ```bash
 cargo install tauri-cli --version "^2"
 cargo tauri dev
