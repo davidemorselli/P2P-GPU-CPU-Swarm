@@ -17,6 +17,24 @@ pub const SPLIT_ENVELOPE_MAGIC: &[u8; 4] = b"GSL1";
 /// Magic header for FP16-compressed serialized inter-peer hidden-state envelopes (`GSL2`).
 pub const SPLIT_ENVELOPE_MAGIC_V2: &[u8; 4] = b"GSL2";
 
+/// Maximum serialized request/response payload accepted by the warm split worker (64 MiB).
+const MAX_SPLIT_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Returns `true` if `digest` strictly matches `^[a-z0-9]+:[0-9a-f]{64}$`.
+pub fn is_valid_ollama_digest(digest: &str) -> bool {
+    let Some((algo, hex)) = digest.split_once(':') else {
+        return false;
+    };
+    !algo.is_empty()
+        && algo
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Returns `true` if `bytes` starts with a `GSL1` (FP32) or `GSL2` (FP16) hidden-state envelope header.
 pub fn is_split_envelope(bytes: &[u8]) -> bool {
     bytes.len() >= 32
@@ -116,11 +134,20 @@ impl WarmSplitWorker {
         max_tokens: u32,
         payload: &[u8],
     ) -> Result<(bool, Vec<u8>, u64)> {
+        if payload.len() > MAX_SPLIT_PAYLOAD_BYTES {
+            return Err(anyhow!(
+                "Split worker payload exceeds 64 MiB limit ({} bytes)",
+                payload.len()
+            ));
+        }
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| anyhow!("Split worker payload length overflows u32"))?;
+
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&start_layer.to_le_bytes());
         hdr[4..8].copy_from_slice(&end_layer.to_le_bytes());
         hdr[8..12].copy_from_slice(&max_tokens.to_le_bytes());
-        hdr[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        hdr[12..16].copy_from_slice(&payload_len.to_le_bytes());
 
         self.stdin.write_all(&hdr)?;
         if !payload.is_empty() {
@@ -133,6 +160,11 @@ impl WarmSplitWorker {
         let ok = resp_hdr[0] != 0;
         let compute_ms = u64::from_le_bytes(resp_hdr[1..9].try_into().unwrap());
         let out_len = u32::from_le_bytes(resp_hdr[9..13].try_into().unwrap()) as usize;
+        if out_len > MAX_SPLIT_PAYLOAD_BYTES {
+            return Err(anyhow!(
+                "Split worker response exceeds 64 MiB limit ({out_len} bytes)"
+            ));
+        }
 
         let mut out_bytes = vec![0u8; out_len];
         if out_len > 0 {
@@ -290,7 +322,7 @@ impl AdaptiveLlamaEngine {
         model: &Path,
         req: &InferenceRequest,
     ) -> Result<(Vec<u8>, u64)> {
-        let is_final_hop = req.end_layer + 1 >= self.stub.total_layers;
+        let is_final_hop = req.end_layer.saturating_add(1) >= self.stub.total_layers;
 
         // Layer 0 accepts raw UTF-8 prompt bytes; wrap them in the chat template once.
         // Subsequent hops receive the exact `GSL1` binary hidden-state envelope verbatim.
@@ -497,7 +529,8 @@ fn clean_output_bytes(raw: &[u8]) -> Vec<u8> {
 
 impl PipelineEngine for AdaptiveLlamaEngine {
     fn execute_layers(&self, req: &InferenceRequest) -> Result<(Vec<u8>, u64)> {
-        let is_full_model = req.start_layer == 0 && req.end_layer + 1 >= self.stub.total_layers;
+        let is_full_model =
+            req.start_layer == 0 && req.end_layer.saturating_add(1) >= self.stub.total_layers;
 
         if let Some(model) = self.gguf_model_path.as_deref().filter(|p| p.exists()) {
             if is_full_model {
@@ -617,6 +650,9 @@ fn collect_ollama_manifests(
                                 .unwrap_or("");
                             if media == "application/vnd.ollama.image.model" {
                                 if let Some(digest) = layer.get("digest").and_then(|v| v.as_str()) {
+                                    if !is_valid_ollama_digest(digest) {
+                                        continue;
+                                    }
                                     let blob_path = blobs_dir.join(digest.replace(':', "-"));
                                     if let Ok(meta) = fs::metadata(&blob_path) {
                                         // Build readable name from relative manifest path (e.g. qwen2.5:0.5b)
@@ -805,20 +841,36 @@ mod tests {
         let (out1, ms1) = engine
             .run_live_split_layers(&split_bin, &model.path, &req)
             .unwrap();
+        let pid1 = engine
+            .warm_worker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("warm worker spawned after req1")
+            .child
+            .id();
         let (out2, ms2) = engine
             .run_live_split_layers(&split_bin, &model.path, &req)
             .unwrap();
+        let pid2 = engine
+            .warm_worker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("warm worker still alive after req2")
+            .child
+            .id();
 
         let text1 = String::from_utf8_lossy(&out1);
         let text2 = String::from_utf8_lossy(&out2);
-        println!("Warm worker req1 (cold): {} ms -> {:?}", ms1, text1);
-        println!("Warm worker req2 (warm): {} ms -> {:?}", ms2, text2);
+        println!("Warm worker req1 (cold, pid={}): {} ms -> {:?}", pid1, ms1, text1);
+        println!("Warm worker req2 (warm, pid={}): {} ms -> {:?}", pid2, ms2, text2);
 
         assert_eq!(out1, out2, "Warm worker responses should be identical");
         assert!(text1.contains('4'), "Expected '4' in output, got: {text1:?}");
-        assert!(
-            ms2 < ms1,
-            "Expected warm 2nd request ({ms2} ms) to be faster than cold 1st request ({ms1} ms)"
+        assert_eq!(
+            pid1, pid2,
+            "Expected warm worker child process to be reused across consecutive requests"
         );
     }
 
@@ -879,5 +931,20 @@ mod tests {
             generated.contains('4'),
             "Expected persistent-KV 2-hop per-token decode to contain '4', got: {generated:?}"
         );
+    }
+
+    #[test]
+    fn validates_ollama_manifest_digest() {
+        let valid = format!("sha256:{}", "a".repeat(64));
+        assert!(is_valid_ollama_digest(&valid));
+        assert!(is_valid_ollama_digest(&format!("blake3:{}", "0123456789abcdef".repeat(4))));
+        assert!(!is_valid_ollama_digest("../etc/passwd"));
+        assert!(!is_valid_ollama_digest(&format!("sha256:../{}", "a".repeat(61))));
+        assert!(!is_valid_ollama_digest(&format!("sha256:/{}", "a".repeat(63))));
+        assert!(!is_valid_ollama_digest(&format!("sha256:{}", "A".repeat(64))));
+        assert!(!is_valid_ollama_digest(&format!("sha256:{}", "a".repeat(63))));
+        assert!(!is_valid_ollama_digest(&format!("sha256:{}", "a".repeat(65))));
+        assert!(!is_valid_ollama_digest(&format!(":{}", "a".repeat(64))));
+        assert!(!is_valid_ollama_digest("SHA256:0000"));
     }
 }

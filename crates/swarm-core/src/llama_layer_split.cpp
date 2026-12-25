@@ -56,6 +56,7 @@ namespace {
 
 constexpr uint8_t kMagicV1[4] = {'G', 'S', 'L', '1'}; // legacy FP32 activations
 constexpr uint8_t kMagicV2[4] = {'G', 'S', 'L', '2'}; // compressed FP16 activations
+constexpr size_t kMaxPayloadBytes = 64u * 1024u * 1024u; // 64 MiB DoS cap
 
 struct Envelope {
     uint32_t start_layer = 0;
@@ -164,6 +165,12 @@ static bool decode_envelope(const std::vector<uint8_t> & buf, Envelope & env, st
     env.prompt.assign(reinterpret_cast<const char *>(buf.data() + off), prompt_len);
     off += prompt_len;
 
+    const size_t elem_size = is_fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
+    if (env.n_tokens > 0 && env.n_embd > 0 &&
+        static_cast<size_t>(env.n_tokens) > (kMaxPayloadBytes / elem_size) / static_cast<size_t>(env.n_embd)) {
+        err = "GSL activation dimensions overflow or exceed 64 MiB limit";
+        return false;
+    }
     const size_t n_floats = static_cast<size_t>(env.n_tokens) * static_cast<size_t>(env.n_embd);
     if (is_fp16) {
         const size_t act_bytes = n_floats * sizeof(ggml_fp16_t);
@@ -652,6 +659,11 @@ int main(int argc, char ** argv) {
                 !read_frame_u32_le(payload_len)) {
                 std::cerr << "Truncated request header in --serve mode\n";
                 exit_code = 20;
+                break;
+            }
+            if (payload_len > kMaxPayloadBytes) {
+                std::cerr << "Request payload exceeds 64 MiB limit in --serve mode\n";
+                exit_code = 24;
                 break;
             }
             payload.resize(payload_len);

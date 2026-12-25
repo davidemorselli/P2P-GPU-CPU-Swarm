@@ -73,6 +73,27 @@ function revealTextProgressively(el, text, scrollContainer) {
   }, 20);
 }
 
+function clearEl(el) {
+  while (el.firstChild) {
+    el.removeChild(el.firstChild);
+  }
+}
+
+function appendStrong(parent, text) {
+  const strong = document.createElement("strong");
+  strong.textContent = text;
+  parent.appendChild(strong);
+}
+
+function appendText(parent, text) {
+  parent.appendChild(document.createTextNode(text));
+}
+
+function clampPct(value) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, value));
+}
+
 async function refreshSnapshot() {
   try {
     const snap = await invokeBackend("get_snapshot");
@@ -98,19 +119,29 @@ async function refreshSnapshot() {
 
     const hw = snap.hardware;
     const hwSummary = document.getElementById("hw-summary");
+    clearEl(hwSummary);
     if (hw.has_dedicated_gpu) {
-      hwSummary.innerHTML =
-        `<strong>Detected GPU:</strong> ${hw.gpu_name} (${hw.gpu_vram_mib} MiB VRAM, ${hw.gpu_backend}) · ` +
-        `<strong>Engine:</strong> ${snap.engine_label} · ` +
-        `<strong>CPU:</strong> ${hw.cpu_cores} cores (${hw.cpu_idle_pct}% idle) · ` +
-        `<strong>Status:</strong> ${snap.accepting_work ? "Accepting swarm work" : "Paused"}`;
+      appendStrong(hwSummary, "Detected GPU:");
+      appendText(hwSummary, ` ${hw.gpu_name} (${hw.gpu_vram_mib} MiB VRAM, ${hw.gpu_backend}) · `);
+      appendStrong(hwSummary, "Engine:");
+      appendText(hwSummary, ` ${snap.engine_label} · `);
+      appendStrong(hwSummary, "CPU:");
+      appendText(hwSummary, ` ${hw.cpu_cores} cores (${hw.cpu_idle_pct}% idle) · `);
+      appendStrong(hwSummary, "Status:");
+      appendText(hwSummary, ` ${snap.accepting_work ? "Accepting swarm work" : "Paused"}`);
     } else {
-      hwSummary.innerHTML =
-        `<strong>No dedicated GPU detected → Adaptive CPU-Idle Mode</strong><br/>` +
-        `Engine: <strong>${snap.engine_label}</strong> · ` +
-        `CPU: <strong>${hw.cpu_cores} cores</strong> (currently <strong>${hw.cpu_idle_pct}% idle</strong>) · ` +
-        `RAM: <strong>${hw.available_ram_mib} MiB</strong> available / ${hw.total_ram_mib} MiB total · ` +
-        `Status: <strong>${snap.accepting_work ? "Accepting idle work" : "Paused / CPU busy"}</strong>`;
+      appendStrong(hwSummary, "No dedicated GPU detected → Adaptive CPU-Idle Mode");
+      hwSummary.appendChild(document.createElement("br"));
+      appendText(hwSummary, "Engine: ");
+      appendStrong(hwSummary, String(snap.engine_label));
+      appendText(hwSummary, " · CPU: ");
+      appendStrong(hwSummary, `${hw.cpu_cores} cores`);
+      appendText(hwSummary, " (currently ");
+      appendStrong(hwSummary, `${hw.cpu_idle_pct}% idle`);
+      appendText(hwSummary, ") · RAM: ");
+      appendStrong(hwSummary, `${hw.available_ram_mib} MiB`);
+      appendText(hwSummary, ` available / ${hw.total_ram_mib} MiB total · Status: `);
+      appendStrong(hwSummary, snap.accepting_work ? "Accepting idle work" : "Paused / CPU busy");
     }
 
     const chatSub = document.getElementById("chat-engine-subtitle");
@@ -120,13 +151,16 @@ async function refreshSnapshot() {
 
     const modelSel = document.getElementById("model-select");
     if (modelSel && modelSel.options.length === 0) {
-      const opts = [
-        `<option value="__stub__">Stub Pipeline (multi-hop demo)</option>`,
-        ...snap.available_models.map(
-          (m) => `<option value="${m.model_id}|${m.path}">${m.model_id} (${m.size_mib} MiB · ${m.source})</option>`
-        ),
-      ];
-      modelSel.innerHTML = opts.join("");
+      const stubOpt = document.createElement("option");
+      stubOpt.value = "__stub__";
+      stubOpt.textContent = "Stub Pipeline (multi-hop demo)";
+      modelSel.appendChild(stubOpt);
+      snap.available_models.forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = `${m.model_id}|${m.path}`;
+        opt.textContent = `${m.model_id} (${m.size_mib} MiB · ${m.source})`;
+        modelSel.appendChild(opt);
+      });
       if (snap.active_gguf_path) {
         const matchVal = `${snap.model_id}|${snap.active_gguf_path}`;
         if (Array.from(modelSel.options).some((o) => o.value === matchVal)) {
@@ -139,57 +173,122 @@ async function refreshSnapshot() {
     if (syncPeerSel) {
       const remotePeers = snap.peers.filter((p) => p.peer_id !== snap.local_peer_id);
       const prev = syncPeerSel.value;
-      syncPeerSel.innerHTML = remotePeers.length
-        ? remotePeers
-            .map((p) => `<option value="${p.peer_id}">${p.nickname} (L${p.start_layer}..=${p.end_layer})</option>`)
-            .join("")
-        : `<option value="">No remote peers yet</option>`;
+      clearEl(syncPeerSel);
+      if (remotePeers.length) {
+        remotePeers.forEach((p) => {
+          const opt = document.createElement("option");
+          opt.value = String(p.peer_id || "");
+          opt.textContent = `${p.nickname} (L${p.start_layer}..=${p.end_layer})`;
+          syncPeerSel.appendChild(opt);
+        });
+      } else {
+        const emptyOpt = document.createElement("option");
+        emptyOpt.value = "";
+        emptyOpt.textContent = "No remote peers yet";
+        syncPeerSel.appendChild(emptyOpt);
+      }
       if (prev && remotePeers.some((p) => p.peer_id === prev)) {
         syncPeerSel.value = prev;
       }
     }
 
     const addrsEl = document.getElementById("listen-addrs");
-    addrsEl.innerHTML = snap.listen_addrs.length
-      ? snap.listen_addrs.map((a) => `<div>${a}</div>`).join("")
-      : "Starting listener...";
+    clearEl(addrsEl);
+    if (snap.listen_addrs.length) {
+      snap.listen_addrs.forEach((a) => {
+        const div = document.createElement("div");
+        div.textContent = String(a);
+        addrsEl.appendChild(div);
+      });
+    } else {
+      addrsEl.textContent = "Starting listener...";
+    }
 
     document.getElementById("peer-count").textContent = snap.peers.length;
     const tbody = document.getElementById("peer-table-body");
-    tbody.innerHTML = snap.peers
-      .map((p) => {
-        const leftPct = (p.start_layer / snap.total_layers) * 100;
-        const widthPct = ((p.end_layer - p.start_layer + 1) / snap.total_layers) * 100;
-        const devClass = p.device_kind === "GPU" ? "pill device gpu" : "pill device";
-        const shortId = p.peer_id ? p.peer_id.slice(-8) : "";
-        const isLocal = p.peer_id === snap.local_peer_id;
-        return `<tr>
-          <td><strong>${p.nickname}</strong>${isLocal ? " (you)" : ""}<div class="muted" style="font-size:11px;font-family:monospace;">…${shortId}</div></td>
-          <td><code>${p.model_id}</code></td>
-          <td><span class="${devClass}">${p.device_kind}</span></td>
-          <td>L${p.start_layer}..=${p.end_layer}</td>
-          <td>
-            <div class="bar-track">
-              <div class="bar-fill" style="left:${leftPct}%;width:${widthPct}%"></div>
-            </div>
-          </td>
-          <td>${p.memory_mib} MiB</td>
-          <td>~${p.estimated_tps.toFixed(1)} tok/s</td>
-          <td>${p.accepting_work ? "Accepting" : "Busy / Paused"}</td>
-        </tr>`;
-      })
-      .join("");
+    clearEl(tbody);
+    const totalLayers = Number(snap.total_layers) > 0 ? Number(snap.total_layers) : 1;
+    snap.peers.forEach((p) => {
+      const leftPct = clampPct((Number(p.start_layer) / totalLayers) * 100);
+      const widthPct = clampPct(((Number(p.end_layer) - Number(p.start_layer) + 1) / totalLayers) * 100);
+      const devClass = p.device_kind === "GPU" ? "pill device gpu" : "pill device";
+      const shortId = p.peer_id ? String(p.peer_id).slice(-8) : "";
+      const isLocal = p.peer_id === snap.local_peer_id;
+
+      const tr = document.createElement("tr");
+
+      const tdPeer = document.createElement("td");
+      appendStrong(tdPeer, String(p.nickname || ""));
+      if (isLocal) {
+        appendText(tdPeer, " (you)");
+      }
+      const idDiv = document.createElement("div");
+      idDiv.className = "muted";
+      idDiv.style.fontSize = "11px";
+      idDiv.style.fontFamily = "monospace";
+      idDiv.textContent = `…${shortId}`;
+      tdPeer.appendChild(idDiv);
+      tr.appendChild(tdPeer);
+
+      const tdModel = document.createElement("td");
+      const code = document.createElement("code");
+      code.textContent = String(p.model_id || "");
+      tdModel.appendChild(code);
+      tr.appendChild(tdModel);
+
+      const tdDev = document.createElement("td");
+      const devSpan = document.createElement("span");
+      devSpan.className = devClass;
+      devSpan.textContent = String(p.device_kind || "");
+      tdDev.appendChild(devSpan);
+      tr.appendChild(tdDev);
+
+      const tdLayers = document.createElement("td");
+      tdLayers.textContent = `L${p.start_layer}..=${p.end_layer}`;
+      tr.appendChild(tdLayers);
+
+      const tdCov = document.createElement("td");
+      const barTrack = document.createElement("div");
+      barTrack.className = "bar-track";
+      const barFill = document.createElement("div");
+      barFill.className = "bar-fill";
+      barFill.style.left = `${leftPct}%`;
+      barFill.style.width = `${widthPct}%`;
+      barTrack.appendChild(barFill);
+      tdCov.appendChild(barTrack);
+      tr.appendChild(tdCov);
+
+      const tdMem = document.createElement("td");
+      tdMem.textContent = `${p.memory_mib} MiB`;
+      tr.appendChild(tdMem);
+
+      const tdSpeed = document.createElement("td");
+      const estTps = Number.isFinite(Number(p.estimated_tps)) ? Number(p.estimated_tps).toFixed(1) : "0.0";
+      tdSpeed.textContent = `~${estTps} tok/s`;
+      tr.appendChild(tdSpeed);
+
+      const tdStatus = document.createElement("td");
+      tdStatus.textContent = p.accepting_work ? "Accepting" : "Busy / Paused";
+      tr.appendChild(tdStatus);
+
+      tbody.appendChild(tr);
+    });
 
     const shardsEl = document.getElementById("shards-list");
-    shardsEl.innerHTML = snap.shards
-      .map((s) => {
-        const pct = s.chunks_total ? Math.round((s.chunks_present / s.chunks_total) * 100) : 0;
-        return `<div class="shard-tile">
-          <strong>Layer ${s.layer_index}</strong>
-          <div class="muted">${s.chunks_present}/${s.chunks_total} chunks (${pct}%)</div>
-        </div>`;
-      })
-      .join("");
+    clearEl(shardsEl);
+    snap.shards.forEach((s) => {
+      const pct = s.chunks_total ? Math.round((s.chunks_present / s.chunks_total) * 100) : 0;
+      const tile = document.createElement("div");
+      tile.className = "shard-tile";
+      const title = document.createElement("strong");
+      title.textContent = `Layer ${s.layer_index}`;
+      const meta = document.createElement("div");
+      meta.className = "muted";
+      meta.textContent = `${s.chunks_present}/${s.chunks_total} chunks (${pct}%)`;
+      tile.appendChild(title);
+      tile.appendChild(meta);
+      shardsEl.appendChild(tile);
+    });
 
     if (!latestBudget) {
       latestBudget = snap.compute_budget;
@@ -267,10 +366,12 @@ document.getElementById("clear-chat-btn").addEventListener("click", () => {
   stopChatTimers();
   chatHistory = [];
   const log = document.getElementById("chat-log");
-  log.innerHTML =
-    `<div class="chat-msg system">` +
-    `Chat history cleared. Send a prompt to execute a multi-hop pipeline across active GPU / CPU-idle peers.` +
-    `</div>`;
+  clearEl(log);
+  const sysDiv = document.createElement("div");
+  sysDiv.className = "chat-msg system";
+  sysDiv.textContent =
+    "Chat history cleared. Send a prompt to execute a multi-hop pipeline across active GPU / CPU-idle peers.";
+  log.appendChild(sysDiv);
 });
 
 document.getElementById("chat-form").addEventListener("submit", async (e) => {
@@ -319,7 +420,10 @@ document.getElementById("chat-form").addEventListener("submit", async (e) => {
     const hopSummary = res.hops
       .map((h) => `${h.nickname}[${h.device_kind}](L${h.start_layer}..${h.end_layer})`)
       .join(" → ");
-    botDiv.innerHTML = `<div class="hop-meta">Model: ${res.model_id} · Route: ${hopSummary} · ${res.total_ms} ms</div>`;
+    const hopMeta = document.createElement("div");
+    hopMeta.className = "hop-meta";
+    hopMeta.textContent = `Model: ${res.model_id} · Route: ${hopSummary} · ${res.total_ms} ms`;
+    botDiv.appendChild(hopMeta);
     const body = document.createElement("div");
     botDiv.appendChild(body);
     log.appendChild(botDiv);

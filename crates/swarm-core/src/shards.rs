@@ -60,7 +60,10 @@ impl LocalShardStore {
         &self.root_dir
     }
 
-    pub fn model_dir(&self, model_id: &str) -> PathBuf {
+    pub fn model_dir(&self, model_id: &str) -> Result<PathBuf> {
+        if model_id.is_empty() || model_id == "." || model_id == ".." {
+            return Err(anyhow!("invalid model_id for shard storage: {model_id:?}"));
+        }
         let safe: String = model_id
             .chars()
             .map(|c| {
@@ -71,12 +74,20 @@ impl LocalShardStore {
                 }
             })
             .collect();
-        self.root_dir.join(safe)
+        if safe.is_empty() || safe == "." || safe == ".." || safe.contains("..") {
+            return Err(anyhow!("invalid sanitized model_id for shard storage: {model_id:?}"));
+        }
+        let path = self.root_dir.join(&safe);
+        if path.parent() != Some(self.root_dir.as_path()) {
+            return Err(anyhow!("model shard path escapes root_dir: {model_id:?}"));
+        }
+        Ok(path)
     }
 
-    pub fn layer_dir(&self, model_id: &str, layer_index: u32) -> PathBuf {
-        self.model_dir(model_id)
-            .join(format!("layer_{layer_index:04}"))
+    pub fn layer_dir(&self, model_id: &str, layer_index: u32) -> Result<PathBuf> {
+        Ok(self
+            .model_dir(model_id)?
+            .join(format!("layer_{layer_index:04}")))
     }
 
     pub fn set_manifest(&mut self, manifest: ModelShardManifest) {
@@ -134,7 +145,7 @@ impl LocalShardStore {
         }
         entries.sort_by_key(|(idx, _, _)| *idx);
 
-        let dir = self.layer_dir(model_id, layer_index);
+        let dir = self.layer_dir(model_id, layer_index)?;
         fs::create_dir_all(&dir)
             .with_context(|| format!("failed to create shard dir {}", dir.display()))?;
 
@@ -166,7 +177,7 @@ impl LocalShardStore {
 
     /// Loads and BLAKE3-verifies all persisted chunks for `(model_id, layer_index)` from disk.
     pub fn load_layer_chunks(&mut self, model_id: &str, layer_index: u32) -> Result<LayerShardMeta> {
-        let dir = self.layer_dir(model_id, layer_index);
+        let dir = self.layer_dir(model_id, layer_index)?;
         let meta_path = dir.join("meta.json");
         let meta_bytes = fs::read(&meta_path)
             .with_context(|| format!("failed to read layer meta {}", meta_path.display()))?;
@@ -197,7 +208,7 @@ impl LocalShardStore {
             .manifests
             .get(model_id)
             .ok_or_else(|| anyhow!("no manifest found for {model_id}"))?;
-        let dir = self.model_dir(model_id);
+        let dir = self.model_dir(model_id)?;
         fs::create_dir_all(&dir)?;
         let path = dir.join("manifest.json");
         fs::write(&path, serde_json::to_vec_pretty(manifest)?)
@@ -207,7 +218,7 @@ impl LocalShardStore {
 
     /// Loads `manifest.json` for `model_id` from disk and registers it in memory.
     pub fn load_manifest(&mut self, model_id: &str) -> Result<ModelShardManifest> {
-        let path = self.model_dir(model_id).join("manifest.json");
+        let path = self.model_dir(model_id)?.join("manifest.json");
         let raw = fs::read(&path)
             .with_context(|| format!("failed to read manifest {}", path.display()))?;
         let manifest: ModelShardManifest = serde_json::from_slice(&raw)
@@ -380,6 +391,7 @@ mod tests {
         // Corrupt a persisted chunk and confirm verification rejects it.
         let chunk_file = reloaded
             .layer_dir("qwen2.5:0.5b", 0)
+            .unwrap()
             .join("chunk_000000.bin");
         let mut bad = fs::read(&chunk_file).unwrap();
         bad[0] ^= 0xff;
@@ -389,5 +401,18 @@ mod tests {
         assert!(bad_reload.load_layer_chunks("qwen2.5:0.5b", 0).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_dir_rejects_path_traversal() {
+        let store = LocalShardStore::new("/tmp/gpu-swarm-shards");
+        assert!(store.model_dir("").is_err());
+        assert!(store.model_dir(".").is_err());
+        assert!(store.model_dir("..").is_err());
+        assert!(store.model_dir("../etc").is_err());
+        assert!(store.model_dir("a..b").is_err());
+        assert!(store.layer_dir("..", 0).is_err());
+        let ok = store.model_dir("qwen2.5:0.5b").unwrap();
+        assert_eq!(ok, PathBuf::from("/tmp/gpu-swarm-shards/qwen2.5_0.5b"));
     }
 }

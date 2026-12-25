@@ -25,6 +25,66 @@ const PEER_TTL: Duration = Duration::from_secs(45);
 const MAX_DIAL_FAILURES: u32 = 2;
 const MIB_PER_LAYER_HEURISTIC: u32 = 128;
 const TAILSCALE_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_KNOWN_PEERS: usize = 512;
+const MAX_TOTAL_LAYERS: u32 = 1024;
+const MAX_NICKNAME_CHARS: usize = 64;
+const MAX_MODEL_ID_CHARS: usize = 128;
+const MAX_HIDDEN_STATE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SHARD_STORE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Constant-time string equality check for comparing swarm tags without timing leaks.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff = ab.len() ^ bb.len();
+    let max_len = ab.len().max(bb.len());
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
+}
+
+fn sanitize_string(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+/// Validates and sanitizes an incoming remote `PeerAdvertisement` from the DHT.
+/// Rejects self-overwrites, mismatched publishers, wrong `swarm_tag`, and invalid layer bounds.
+fn validate_peer_advertisement(
+    mut adv: PeerAdvertisement,
+    expected_swarm_tag: &str,
+    local_peer_str: &str,
+    publisher: Option<&PeerId>,
+) -> Option<PeerAdvertisement> {
+    if !ct_eq(&adv.swarm_tag, expected_swarm_tag) {
+        return None;
+    }
+    if adv.peer_id == local_peer_str {
+        return None;
+    }
+    let claimed_pid = PeerId::from_str(&adv.peer_id).ok()?;
+    let pub_pid = publisher?;
+    if claimed_pid != *pub_pid {
+        return None;
+    }
+    if adv.total_layers == 0
+        || adv.total_layers > MAX_TOTAL_LAYERS
+        || adv.start_layer > adv.end_layer
+        || adv.end_layer >= adv.total_layers
+    {
+        return None;
+    }
+    adv.nickname = sanitize_string(&adv.nickname, MAX_NICKNAME_CHARS);
+    adv.model_id = sanitize_string(&adv.model_id, MAX_MODEL_ID_CHARS);
+    adv.device_kind = sanitize_string(&adv.device_kind, 32);
+    adv.backend = sanitize_string(&adv.backend, 64);
+    Some(adv)
+}
 
 /// Parses `tailscale status --json` output and returns `/ip4/<ip>/tcp/<port>` multiaddrs
 /// for online remote peers (skipping `Self`, offline peers, and non-IPv4 addresses).
@@ -981,13 +1041,22 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
                             data,
                             reply,
                         } => {
-                            let res = shard_store.put_verified_chunk(
-                                &model_id,
-                                layer_index,
-                                chunk_index,
-                                &blake3_hex,
-                                data,
-                            );
+                            let res = if shard_store.total_bytes_stored().saturating_add(data.len())
+                                > MAX_SHARD_STORE_BYTES
+                            {
+                                Err(anyhow!(
+                                    "Shard store memory cap ({} MiB) exceeded",
+                                    MAX_SHARD_STORE_BYTES / (1024 * 1024)
+                                ))
+                            } else {
+                                shard_store.put_verified_chunk(
+                                    &model_id,
+                                    layer_index,
+                                    chunk_index,
+                                    &blake3_hex,
+                                    data,
+                                )
+                            };
                             let _ = reply.send(res);
                         }
                     }
@@ -1117,35 +1186,52 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
                                 ..
                             },
                         )) => {
-                            if let Ok(adv) = serde_json::from_slice::<PeerAdvertisement>(&peer_rec.record.value) {
-                                if adv.swarm_tag == config.swarm_mode.swarm_tag() {
-                                    info!(
-                                        "DHT discovered peer {} [{}] hosting layers {}..={}",
-                                        adv.nickname, adv.device_kind, adv.start_layer, adv.end_layer
-                                    );
-                                    if adv.peer_id != local_peer_str {
+                            if let Ok(raw_adv) = serde_json::from_slice::<PeerAdvertisement>(&peer_rec.record.value) {
+                                let swarm_tag = config.swarm_mode.swarm_tag();
+                                if let Some(adv) = validate_peer_advertisement(
+                                    raw_adv,
+                                    &swarm_tag,
+                                    &local_peer_str,
+                                    peer_rec.record.publisher.as_ref(),
+                                ) {
+                                    if known_peers.contains_key(&adv.peer_id) || known_peers.len() < MAX_KNOWN_PEERS {
+                                        info!(
+                                            "DHT discovered peer {} [{}] hosting layers {}..={}",
+                                            adv.nickname, adv.device_kind, adv.start_layer, adv.end_layer
+                                        );
                                         peer_last_seen.insert(adv.peer_id.clone(), Instant::now());
+                                        known_peers.insert(adv.peer_id.clone(), adv);
+                                    } else {
+                                        warn!("Ignoring DHT peer {}: known_peers cap ({MAX_KNOWN_PEERS}) reached", adv.peer_id);
                                     }
-                                    known_peers.insert(adv.peer_id.clone(), adv);
                                 }
                             }
                         }
 
                         SwarmEvent::Behaviour(GpuSwarmBehaviourEvent::Kademlia(
                             kad::Event::InboundRequest {
-                                request: kad::InboundRequest::PutRecord { record: Some(rec), .. },
+                                request: kad::InboundRequest::PutRecord { source, record: Some(rec), .. },
                             },
                         )) => {
-                            if let Ok(adv) = serde_json::from_slice::<PeerAdvertisement>(&rec.value) {
-                                if adv.swarm_tag == config.swarm_mode.swarm_tag() {
-                                    info!(
-                                        "DHT received advertisement from {} [{}] layers {}..={}",
-                                        adv.nickname, adv.device_kind, adv.start_layer, adv.end_layer
-                                    );
-                                    if adv.peer_id != local_peer_str {
+                            if let Ok(raw_adv) = serde_json::from_slice::<PeerAdvertisement>(&rec.value) {
+                                let swarm_tag = config.swarm_mode.swarm_tag();
+                                let pub_check = rec.publisher.as_ref().filter(|p| *p == &source);
+                                if let Some(adv) = validate_peer_advertisement(
+                                    raw_adv,
+                                    &swarm_tag,
+                                    &local_peer_str,
+                                    pub_check,
+                                ) {
+                                    if known_peers.contains_key(&adv.peer_id) || known_peers.len() < MAX_KNOWN_PEERS {
+                                        info!(
+                                            "DHT received advertisement from {} [{}] layers {}..={}",
+                                            adv.nickname, adv.device_kind, adv.start_layer, adv.end_layer
+                                        );
                                         peer_last_seen.insert(adv.peer_id.clone(), Instant::now());
+                                        known_peers.insert(adv.peer_id.clone(), adv);
+                                    } else {
+                                        warn!("Ignoring DHT advertisement from {}: known_peers cap ({MAX_KNOWN_PEERS}) reached", adv.peer_id);
                                     }
-                                    known_peers.insert(adv.peer_id.clone(), adv);
                                 }
                             }
                         }
@@ -1195,8 +1281,16 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
                                     if response.ok {
                                         let actual =
                                             blake3::hash(&response.data).to_hex().to_string();
-                                        if actual == response.blake3_hex {
-                                            if let Err(e) = shard_store.put_verified_chunk(
+                                        if ct_eq(&actual, &response.blake3_hex) {
+                                            if shard_store
+                                                .total_bytes_stored()
+                                                .saturating_add(response.data.len())
+                                                > MAX_SHARD_STORE_BYTES
+                                            {
+                                                warn!(
+                                                    "Auto shard sync skipped for {model_id} L{layer_index}#{chunk_index}: shard store memory cap exceeded"
+                                                );
+                                            } else if let Err(e) = shard_store.put_verified_chunk(
                                                 &model_id,
                                                 layer_index,
                                                 chunk_index,
@@ -1240,11 +1334,50 @@ fn handle_incoming_inference(
     engine: &AdaptiveLlamaEngine,
     req: &InferenceRequest,
 ) -> InferenceResponse {
-    if req.swarm_tag != config.swarm_mode.swarm_tag() {
+    if !ct_eq(&req.swarm_tag, &config.swarm_mode.swarm_tag()) {
         return InferenceResponse {
             request_id: req.request_id.clone(),
             ok: false,
             error: Some("Swarm key mismatch: unauthorized peer".to_string()),
+            output_state: Vec::new(),
+            compute_ms: 0,
+        };
+    }
+    if req.model_id != config.model_id {
+        return InferenceResponse {
+            request_id: req.request_id.clone(),
+            ok: false,
+            error: Some(format!(
+                "Model mismatch: requested '{}', hosting '{}'",
+                req.model_id, config.model_id
+            )),
+            output_state: Vec::new(),
+            compute_ms: 0,
+        };
+    }
+    if req.start_layer > req.end_layer
+        || req.start_layer < config.layer_range.0
+        || req.end_layer > config.layer_range.1
+    {
+        return InferenceResponse {
+            request_id: req.request_id.clone(),
+            ok: false,
+            error: Some(format!(
+                "Requested layer range {}..={} outside hosted range {}..={}",
+                req.start_layer, req.end_layer, config.layer_range.0, config.layer_range.1
+            )),
+            output_state: Vec::new(),
+            compute_ms: 0,
+        };
+    }
+    if req.hidden_state.len() > MAX_HIDDEN_STATE_BYTES {
+        return InferenceResponse {
+            request_id: req.request_id.clone(),
+            ok: false,
+            error: Some(format!(
+                "hidden_state exceeds {} MiB limit",
+                MAX_HIDDEN_STATE_BYTES / (1024 * 1024)
+            )),
             output_state: Vec::new(),
             compute_ms: 0,
         };
@@ -1287,7 +1420,7 @@ fn handle_incoming_shard_req(
     store: &LocalShardStore,
     req: &ShardChunkRequest,
 ) -> ShardChunkResponse {
-    if req.swarm_tag != config.swarm_mode.swarm_tag() {
+    if !ct_eq(&req.swarm_tag, &config.swarm_mode.swarm_tag()) {
         return ShardChunkResponse {
             ok: false,
             error: Some("Swarm key mismatch".to_string()),
@@ -1398,6 +1531,63 @@ mod tests {
             accepting_work: true,
             estimated_rtt_ms: Some(1),
         }
+    }
+
+    #[test]
+    fn ct_eq_matches_exact_strings_only() {
+        assert!(ct_eq("priv-0123456789abcdef", "priv-0123456789abcdef"));
+        assert!(ct_eq("", ""));
+        assert!(!ct_eq("priv-0123456789abcdef", "priv-0123456789abcdee"));
+        assert!(!ct_eq("priv-0123", "priv-01234"));
+        assert!(!ct_eq("public", "private"));
+    }
+
+    #[test]
+    fn validate_peer_advertisement_enforces_identity_bounds_and_sanitizes() {
+        let local_pid = PeerId::random();
+        let local_str = local_pid.to_string();
+        let remote_pid = PeerId::random();
+        let other_pid = PeerId::random();
+        let tag = "priv-abcdef0123456789";
+
+        let mut adv = dummy_adv(&remote_pid.to_string());
+        adv.swarm_tag = tag.to_string();
+        adv.nickname = format!("evil\x00\x07\n{}", "a".repeat(100));
+        adv.model_id = format!("mod\x1b{}", "m".repeat(150));
+
+        // Valid remote ad is sanitized and clamped
+        let ok = validate_peer_advertisement(adv.clone(), tag, &local_str, Some(&remote_pid))
+            .expect("valid remote ad should pass");
+        assert!(!ok.nickname.chars().any(|c| c.is_control()));
+        assert_eq!(ok.nickname.chars().count(), MAX_NICKNAME_CHARS);
+        assert!(!ok.model_id.chars().any(|c| c.is_control()));
+        assert_eq!(ok.model_id.chars().count(), MAX_MODEL_ID_CHARS);
+
+        // Wrong swarm tag rejected
+        assert!(validate_peer_advertisement(adv.clone(), "other-tag", &local_str, Some(&remote_pid)).is_none());
+
+        // Self-overwrite rejected
+        let mut self_adv = adv.clone();
+        self_adv.peer_id = local_str.clone();
+        assert!(validate_peer_advertisement(self_adv, tag, &local_str, Some(&local_pid)).is_none());
+
+        // Mismatched or missing publisher rejected
+        assert!(validate_peer_advertisement(adv.clone(), tag, &local_str, Some(&other_pid)).is_none());
+        assert!(validate_peer_advertisement(adv.clone(), tag, &local_str, None).is_none());
+
+        // Invalid layer ranges rejected
+        let mut bad_range = adv.clone();
+        bad_range.start_layer = 20;
+        bad_range.end_layer = 10;
+        assert!(validate_peer_advertisement(bad_range, tag, &local_str, Some(&remote_pid)).is_none());
+
+        let mut oob_range = adv.clone();
+        oob_range.end_layer = oob_range.total_layers;
+        assert!(validate_peer_advertisement(oob_range, tag, &local_str, Some(&remote_pid)).is_none());
+
+        let mut huge_layers = adv.clone();
+        huge_layers.total_layers = MAX_TOTAL_LAYERS + 1;
+        assert!(validate_peer_advertisement(huge_layers, tag, &local_str, Some(&remote_pid)).is_none());
     }
 
     #[test]

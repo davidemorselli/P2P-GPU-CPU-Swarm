@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 pub const GGUF_DEFAULT_ALIGNMENT: u64 = 32;
 
+const MAX_TENSOR_COUNT: u64 = 100_000;
+const MAX_KV_COUNT: u64 = 100_000;
+const MAX_TENSOR_DIMS: u32 = 8;
+const MAX_STRING_LEN: u64 = 64 * 1024 * 1024; // 64 MiB
+const MAX_ARRAY_COUNT: u64 = 1_000_000;
+const MAX_ARRAY_DEPTH: u32 = 8;
+
 // GGUF metadata value types (from ggml/include/gguf.h)
 const GGUF_TYPE_UINT8: u32 = 0;
 const GGUF_TYPE_INT8: u32 = 1;
@@ -188,15 +195,17 @@ pub fn parse_layer_index(tensor_name: &str) -> Option<u32> {
     idx_str.parse::<u32>().ok()
 }
 
-fn align_up(value: u64, alignment: u64) -> u64 {
+fn align_up(value: u64, alignment: u64) -> Result<u64> {
     if alignment <= 1 {
-        return value;
+        return Ok(value);
     }
     let rem = value % alignment;
     if rem == 0 {
-        value
+        Ok(value)
     } else {
-        value + (alignment - rem)
+        value
+            .checked_add(alignment - rem)
+            .ok_or_else(|| anyhow!("GGUF offset alignment overflow"))
     }
 }
 
@@ -242,20 +251,31 @@ fn read_i64<R: Read>(r: &mut R) -> Result<i64> {
     Ok(i64::from_le_bytes(b))
 }
 
+fn seek_forward_checked<R: Read + Seek>(r: &mut R, len: u64) -> Result<()> {
+    let offset = i64::try_from(len)
+        .map_err(|_| anyhow!("GGUF seek length exceeds i64::MAX: {len}"))?;
+    r.seek(SeekFrom::Current(offset))?;
+    Ok(())
+}
+
 fn read_string<R: Read>(r: &mut R) -> Result<String> {
-    let len = read_u64(r)? as usize;
-    if len > 16 * 1024 * 1024 {
-        bail!("GGUF string length unexpectedly large: {len}");
+    let len = read_u64(r)?;
+    if len > MAX_STRING_LEN {
+        bail!("GGUF string length exceeds maximum ({len} > {MAX_STRING_LEN})");
     }
-    let mut buf = vec![0u8; len];
+    let len_usize = usize::try_from(len)
+        .map_err(|_| anyhow!("GGUF string length does not fit in usize: {len}"))?;
+    let mut buf = vec![0u8; len_usize];
     r.read_exact(&mut buf)?;
     String::from_utf8(buf).context("invalid UTF-8 in GGUF string")
 }
 
 fn skip_string<R: Read + Seek>(r: &mut R) -> Result<()> {
     let len = read_u64(r)?;
-    r.seek(SeekFrom::Current(len as i64))?;
-    Ok(())
+    if len > MAX_STRING_LEN {
+        bail!("GGUF string length exceeds maximum ({len} > {MAX_STRING_LEN})");
+    }
+    seek_forward_checked(r, len)
 }
 
 fn scalar_byte_size(val_type: u32) -> Option<u64> {
@@ -268,24 +288,29 @@ fn scalar_byte_size(val_type: u32) -> Option<u64> {
     })
 }
 
-fn skip_kv_value<R: Read + Seek>(r: &mut R, val_type: u32) -> Result<()> {
+fn skip_kv_value<R: Read + Seek>(r: &mut R, val_type: u32, depth: u32) -> Result<()> {
+    if depth > MAX_ARRAY_DEPTH {
+        bail!("GGUF array recursion depth exceeds maximum ({MAX_ARRAY_DEPTH})");
+    }
     if let Some(sz) = scalar_byte_size(val_type) {
-        r.seek(SeekFrom::Current(sz as i64))?;
-        return Ok(());
+        return seek_forward_checked(r, sz);
     }
     match val_type {
         GGUF_TYPE_STRING => skip_string(r),
         GGUF_TYPE_ARRAY => {
             let elem_type = read_u32(r)?;
             let count = read_u64(r)?;
+            if count > MAX_ARRAY_COUNT {
+                bail!("GGUF array element count exceeds maximum ({count} > {MAX_ARRAY_COUNT})");
+            }
             if let Some(sz) = scalar_byte_size(elem_type) {
                 let total = sz
                     .checked_mul(count)
                     .ok_or_else(|| anyhow!("GGUF array byte length overflow"))?;
-                r.seek(SeekFrom::Current(total as i64))?;
+                seek_forward_checked(r, total)?;
             } else {
                 for _ in 0..count {
-                    skip_kv_value(r, elem_type)?;
+                    skip_kv_value(r, elem_type, depth + 1)?;
                 }
             }
             Ok(())
@@ -317,7 +342,7 @@ fn read_kv_as_u64<R: Read + Seek>(r: &mut R, val_type: u32) -> Result<Option<u64
         GGUF_TYPE_UINT64 => Ok(Some(read_u64(r)?)),
         GGUF_TYPE_INT64 => Ok(Some(read_i64(r)?.max(0) as u64)),
         _ => {
-            skip_kv_value(r, val_type)?;
+            skip_kv_value(r, val_type, 0)?;
             Ok(None)
         }
     }
@@ -344,6 +369,12 @@ pub fn parse_gguf_file(path: impl AsRef<Path>) -> Result<GgufFileInfo> {
 
     let tensor_count = read_u64(&mut reader)?;
     let kv_count = read_u64(&mut reader)?;
+    if tensor_count > MAX_TENSOR_COUNT {
+        bail!("GGUF tensor_count exceeds maximum ({tensor_count} > {MAX_TENSOR_COUNT})");
+    }
+    if kv_count > MAX_KV_COUNT {
+        bail!("GGUF kv_count exceeds maximum ({kv_count} > {MAX_KV_COUNT})");
+    }
 
     let mut architecture: Option<String> = None;
     let mut alignment: u64 = GGUF_DEFAULT_ALIGNMENT;
@@ -365,7 +396,7 @@ pub fn parse_gguf_file(path: impl AsRef<Path>) -> Result<GgufFileInfo> {
                 block_count_kvs.push((key, v));
             }
         } else {
-            skip_kv_value(&mut reader, val_type)?;
+            skip_kv_value(&mut reader, val_type, 0)?;
         }
     }
 
@@ -381,6 +412,11 @@ pub fn parse_gguf_file(path: impl AsRef<Path>) -> Result<GgufFileInfo> {
     for _ in 0..tensor_count {
         let name = read_string(&mut reader)?;
         let n_dims = read_u32(&mut reader)?;
+        if n_dims > MAX_TENSOR_DIMS {
+            bail!(
+                "GGUF tensor '{name}' n_dims exceeds maximum ({n_dims} > {MAX_TENSOR_DIMS})"
+            );
+        }
         let mut dims = Vec::with_capacity(n_dims as usize);
         for _ in 0..n_dims {
             dims.push(read_u64(&mut reader)?);
@@ -397,7 +433,7 @@ pub fn parse_gguf_file(path: impl AsRef<Path>) -> Result<GgufFileInfo> {
 
     let header_end_offset = reader.stream_position()?;
     let data_offset = if tensor_count > 0 {
-        align_up(header_end_offset, alignment)
+        align_up(header_end_offset, alignment)?
     } else {
         header_end_offset
     };
@@ -415,14 +451,20 @@ pub fn parse_gguf_file(path: impl AsRef<Path>) -> Result<GgufFileInfo> {
     let mut max_layer_seen: Option<u32> = None;
 
     for raw in raw_tensors {
-        let n_elements = raw
-            .dims
-            .iter()
-            .copied()
-            .fold(1u64, |acc, d| acc.saturating_mul(d));
+        let mut n_elements: u64 = 1;
+        for &d in &raw.dims {
+            n_elements = n_elements.checked_mul(d).ok_or_else(|| {
+                anyhow!("GGUF tensor '{}' element count overflow", raw.name)
+            })?;
+        }
         let size_bytes = if let Some((blk_elems, blk_bytes)) = ggml_type_block_info(raw.ggml_type) {
-            let n_blocks = (n_elements + blk_elems - 1) / blk_elems;
-            n_blocks.saturating_mul(blk_bytes)
+            let n_blocks = n_elements
+                .checked_add(blk_elems - 1)
+                .ok_or_else(|| anyhow!("GGUF tensor '{}' block count overflow", raw.name))?
+                / blk_elems;
+            n_blocks
+                .checked_mul(blk_bytes)
+                .ok_or_else(|| anyhow!("GGUF tensor '{}' byte size overflow", raw.name))?
         } else {
             let next_off = sorted_offsets
                 .iter()
@@ -431,6 +473,19 @@ pub fn parse_gguf_file(path: impl AsRef<Path>) -> Result<GgufFileInfo> {
                 .unwrap_or(max_data_len);
             next_off.saturating_sub(raw.relative_offset)
         };
+
+        let file_offset = data_offset
+            .checked_add(raw.relative_offset)
+            .ok_or_else(|| anyhow!("GGUF tensor '{}' file offset overflow", raw.name))?;
+        let tensor_end = file_offset
+            .checked_add(size_bytes)
+            .ok_or_else(|| anyhow!("GGUF tensor '{}' end offset overflow", raw.name))?;
+        if tensor_end > file_size_bytes {
+            bail!(
+                "GGUF tensor '{}' out of bounds (end={tensor_end} > file_size={file_size_bytes})",
+                raw.name
+            );
+        }
 
         let layer_index = parse_layer_index(&raw.name);
         if let Some(idx) = layer_index {
@@ -449,7 +504,7 @@ pub fn parse_gguf_file(path: impl AsRef<Path>) -> Result<GgufFileInfo> {
 
         tensors.push(GgufTensorInfo {
             type_name: ggml_type_name(raw.ggml_type).to_string(),
-            file_offset: data_offset.saturating_add(raw.relative_offset),
+            file_offset,
             name: raw.name,
             dims: raw.dims,
             ggml_type: raw.ggml_type,
@@ -528,14 +583,43 @@ pub fn read_layer_payload(
         }
     }
 
-    let total_bytes: u64 = selected.iter().map(|t| t.size_bytes).sum();
-    let mut buf = Vec::with_capacity(total_bytes as usize);
+    let mut total_bytes: u64 = 0;
+    for tensor in &selected {
+        let tensor_end = tensor
+            .file_offset
+            .checked_add(tensor.size_bytes)
+            .ok_or_else(|| anyhow!("tensor '{}' end offset overflow", tensor.name))?;
+        if tensor.file_offset < info.data_offset || tensor_end > info.file_size_bytes {
+            bail!(
+                "tensor '{}' out of bounds (data_offset={}, offset={}, size={}, file_size={})",
+                tensor.name,
+                info.data_offset,
+                tensor.file_offset,
+                tensor.size_bytes,
+                info.file_size_bytes
+            );
+        }
+        total_bytes = total_bytes
+            .checked_add(tensor.size_bytes)
+            .ok_or_else(|| anyhow!("layer {layer_index} total payload byte count overflow"))?;
+    }
+
+    let total_usize = usize::try_from(total_bytes)
+        .map_err(|_| anyhow!("layer {layer_index} payload does not fit in usize: {total_bytes}"))?;
+    let mut buf = Vec::with_capacity(total_usize);
     let mut file = File::open(&info.path)
         .with_context(|| format!("failed to open GGUF file {}", info.path.display()))?;
 
     for tensor in &selected {
         let start = buf.len();
-        buf.resize(start + tensor.size_bytes as usize, 0);
+        let tensor_len = usize::try_from(tensor.size_bytes).map_err(|_| {
+            anyhow!(
+                "tensor '{}' size does not fit in usize: {}",
+                tensor.name,
+                tensor.size_bytes
+            )
+        })?;
+        buf.resize(start + tensor_len, 0);
         file.seek(SeekFrom::Start(tensor.file_offset))?;
         file.read_exact(&mut buf[start..]).with_context(|| {
             format!(
@@ -751,5 +835,84 @@ mod tests {
         assert_eq!(parse_layer_index("blk.23.ffn_down.weight"), Some(23));
         assert_eq!(parse_layer_index("token_embd.weight"), None);
         assert_eq!(parse_layer_index("output.weight"), None);
+    }
+
+    #[test]
+    fn rejects_malicious_gguf_headers_and_overflows() {
+        use std::io::Write;
+
+        let dir = temp_shard_dir("bad-headers");
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Excessive tensor_count
+        let bad_tensors = dir.join("huge_tensors.gguf");
+        {
+            let mut f = File::create(&bad_tensors).unwrap();
+            f.write_all(GGUF_MAGIC).unwrap();
+            f.write_all(&3u32.to_le_bytes()).unwrap();
+            f.write_all(&(MAX_TENSOR_COUNT + 1).to_le_bytes()).unwrap();
+            f.write_all(&0u64.to_le_bytes()).unwrap();
+        }
+        assert!(parse_gguf_file(&bad_tensors).is_err());
+
+        // 2. Excessive n_dims
+        let bad_dims = dir.join("huge_dims.gguf");
+        {
+            let mut f = File::create(&bad_dims).unwrap();
+            f.write_all(GGUF_MAGIC).unwrap();
+            f.write_all(&3u32.to_le_bytes()).unwrap();
+            f.write_all(&1u64.to_le_bytes()).unwrap(); // tensor_count = 1
+            f.write_all(&0u64.to_le_bytes()).unwrap(); // kv_count = 0
+            f.write_all(&1u64.to_le_bytes()).unwrap(); // name len = 1
+            f.write_all(b"a").unwrap();
+            f.write_all(&(MAX_TENSOR_DIMS + 1).to_le_bytes()).unwrap();
+        }
+        assert!(parse_gguf_file(&bad_dims).is_err());
+
+        // 3. Deeply nested GGUF_TYPE_ARRAY
+        let deep_arr = dir.join("deep_array.gguf");
+        {
+            let mut f = File::create(&deep_arr).unwrap();
+            f.write_all(GGUF_MAGIC).unwrap();
+            f.write_all(&3u32.to_le_bytes()).unwrap();
+            f.write_all(&0u64.to_le_bytes()).unwrap(); // tensor_count = 0
+            f.write_all(&1u64.to_le_bytes()).unwrap(); // kv_count = 1
+            f.write_all(&1u64.to_le_bytes()).unwrap(); // key len = 1
+            f.write_all(b"k").unwrap();
+            for _ in 0..=(MAX_ARRAY_DEPTH + 1) {
+                f.write_all(&GGUF_TYPE_ARRAY.to_le_bytes()).unwrap();
+                f.write_all(&1u64.to_le_bytes()).unwrap();
+            }
+            f.write_all(&GGUF_TYPE_UINT8.to_le_bytes()).unwrap();
+            f.write_all(&0u8.to_le_bytes()).unwrap();
+        }
+        assert!(parse_gguf_file(&deep_arr).is_err());
+
+        // 4. Seek length exceeding i64::MAX in skip_kv_value
+        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+        assert!(seek_forward_checked(&mut cursor, (i64::MAX as u64) + 1).is_err());
+
+        // 5. align_up overflow
+        assert!(align_up(u64::MAX, 32).is_err());
+
+        // 6. Tensor element count multiplication overflow
+        let overflow_tensor = dir.join("overflow_dims.gguf");
+        {
+            let mut f = File::create(&overflow_tensor).unwrap();
+            f.write_all(GGUF_MAGIC).unwrap();
+            f.write_all(&3u32.to_le_bytes()).unwrap();
+            f.write_all(&1u64.to_le_bytes()).unwrap();
+            f.write_all(&0u64.to_le_bytes()).unwrap();
+            f.write_all(&1u64.to_le_bytes()).unwrap();
+            f.write_all(b"t").unwrap();
+            f.write_all(&2u32.to_le_bytes()).unwrap();
+            f.write_all(&(u64::MAX / 2).to_le_bytes()).unwrap();
+            f.write_all(&4u64.to_le_bytes()).unwrap();
+            f.write_all(&0u32.to_le_bytes()).unwrap(); // F32
+            f.write_all(&0u64.to_le_bytes()).unwrap(); // relative_offset
+        }
+        assert!(parse_gguf_file(&overflow_tensor).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

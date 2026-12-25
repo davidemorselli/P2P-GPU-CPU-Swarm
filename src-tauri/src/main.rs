@@ -47,9 +47,26 @@ async fn select_model(
     gguf_path: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let validated_path = match gguf_path {
+        Some(p) => {
+            let candidate = std::fs::canonicalize(&p)
+                .map_err(|_| "Invalid or inaccessible model path".to_string())?;
+            let allowed = discover_ollama_gguf_models()
+                .into_iter()
+                .filter_map(|m| std::fs::canonicalize(&m.path).ok())
+                .any(|known| known == candidate);
+            if !allowed {
+                return Err(
+                    "Model path is not in the discovered local Ollama models allowlist".to_string(),
+                );
+            }
+            Some(candidate.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
     state
         .swarm
-        .select_model(model_id, gguf_path)
+        .select_model(model_id, validated_path)
         .await
         .map_err(|e| e.to_string())
 }
@@ -61,6 +78,9 @@ async fn sync_layer_from_peer(
     layer_index: u32,
     state: State<'_, AppState>,
 ) -> Result<ShardSyncReport, String> {
+    if layer_index > 1024 {
+        return Err("layer_index exceeds maximum allowed value (1024)".to_string());
+    }
     state
         .swarm
         .sync_layer_from_peer(peer_id, model_id, layer_index)
@@ -73,6 +93,9 @@ async fn send_chat_prompt(
     prompt: String,
     state: State<'_, AppState>,
 ) -> Result<PipelineRunResult, String> {
+    if prompt.len() > 65_536 {
+        return Err("Prompt exceeds maximum allowed length (65536 bytes)".to_string());
+    }
     state
         .swarm
         .run_inference(prompt)
