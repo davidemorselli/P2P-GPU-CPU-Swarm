@@ -174,22 +174,31 @@ fn extract_ipv4_str(ma: &Multiaddr) -> Option<String> {
     None
 }
 
-/// Chooses the contiguous layer window `[start..=end]` that fits `memory_mib`
-/// (using a ~128 MiB/layer heuristic clamped to `1..=total_layers`) and has the
-/// lowest total existing replica coverage among active remote peers for `model_id`.
-/// Ties are broken in favor of the lowest layer index.
-pub fn choose_least_covered_layers(
+fn model_bytes_per_layer_mib(gguf_path: &std::path::Path) -> Option<(u32, u64, u32)> {
+    let info = crate::gguf_slicer::parse_gguf_file(gguf_path).ok()?;
+    if info.block_count == 0 {
+        return None;
+    }
+    let file_mib = info.file_size_bytes.div_ceil(1024 * 1024);
+    let mib_per_layer = (file_mib / info.block_count as u64).max(1) as u32;
+    Some((info.block_count, info.file_size_bytes, mib_per_layer))
+}
+
+/// Same as [`choose_least_covered_layers`] but uses an explicit per-layer memory cost in MiB.
+fn choose_least_covered_layers_with_cost(
     model_id: &str,
     total_layers: u32,
     peers: &[PeerAdvertisement],
     memory_mib: u32,
+    mib_per_layer: u32,
     local_peer_id: &str,
 ) -> (u32, u32) {
     if total_layers == 0 {
         return (0, 0);
     }
 
-    let window = (memory_mib / MIB_PER_LAYER_HEURISTIC).clamp(1, total_layers);
+    let cost = mib_per_layer.max(1);
+    let window = (memory_mib / cost).clamp(1, total_layers);
     let mut coverage = vec![0u32; total_layers as usize];
 
     for p in peers {
@@ -220,6 +229,86 @@ pub fn choose_least_covered_layers(
     }
 
     (best_start, best_start + window - 1)
+}
+
+/// Computes a safe layer range to claim for a GGUF model without over-committing local RAM.
+/// If the full model fits within `safe_mib`, claims `0..=total_layers-1`. Otherwise claims
+/// the least-covered contiguous window that fits `safe_mib`.
+#[allow(clippy::too_many_arguments)]
+fn compute_safe_layer_range(
+    model_id: &str,
+    total_layers: u32,
+    file_size_bytes: u64,
+    mib_per_layer: u32,
+    max_memory_mib: u32,
+    available_ram_mib: u32,
+    peers: &[PeerAdvertisement],
+    local_peer_id: &str,
+) -> (u32, u32) {
+    if total_layers == 0 {
+        return (0, 0);
+    }
+    let safe_mib = max_memory_mib.min(available_ram_mib.saturating_sub(512).max(256));
+    let file_mib = file_size_bytes.div_ceil(1024 * 1024);
+    if file_mib <= safe_mib as u64 {
+        return (0, total_layers - 1);
+    }
+    let cost = mib_per_layer.max(1);
+    let max_layers = (safe_mib / cost).clamp(1, total_layers);
+    choose_least_covered_layers_with_cost(
+        model_id,
+        total_layers,
+        peers,
+        max_layers.saturating_mul(cost),
+        cost,
+        local_peer_id,
+    )
+}
+
+/// Pre-flight RAM guard preventing a solo local node from launching `llama-completion` on a
+/// GGUF model whose size (+15% overhead) exceeds available local RAM.
+fn check_solo_ram_guard(
+    model_id: &str,
+    total_layers: u32,
+    file_size_bytes: u64,
+    available_ram_mib: u32,
+    hop: &crate::pipeline::PipelineHop,
+    local_peer_str: &str,
+) -> Result<()> {
+    if hop.peer_id == local_peer_str
+        && hop.start_layer == 0
+        && hop.end_layer.saturating_add(1) >= total_layers
+    {
+        let file_size_mib = file_size_bytes.div_ceil(1024 * 1024);
+        let required_mib = (file_size_mib as f64 * 1.15).ceil() as u64;
+        if required_mib > available_ram_mib as u64 {
+            return Err(anyhow!(
+                "Model '{model_id}' ({file_size_mib} MiB) exceeds available local RAM ({available_ram_mib} MiB). Connect more peers to split its {total_layers} layers across the swarm."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Chooses the contiguous layer window `[start..=end]` that fits `memory_mib`
+/// (using a ~128 MiB/layer heuristic clamped to `1..=total_layers`) and has the
+/// lowest total existing replica coverage among active remote peers for `model_id`.
+/// Ties are broken in favor of the lowest layer index.
+pub fn choose_least_covered_layers(
+    model_id: &str,
+    total_layers: u32,
+    peers: &[PeerAdvertisement],
+    memory_mib: u32,
+    local_peer_id: &str,
+) -> (u32, u32) {
+    choose_least_covered_layers_with_cost(
+        model_id,
+        total_layers,
+        peers,
+        memory_mib,
+        MIB_PER_LAYER_HEURISTIC,
+        local_peer_id,
+    )
 }
 
 fn is_connection_refused(error_msg: &str) -> bool {
@@ -629,6 +718,28 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
     }
 
     let mut hardware = HardwareProfile::detect();
+    if let Some(ref gguf_path) = config.gguf_model_path {
+        if let Some((total_layers, file_size_bytes, mib_per_layer)) =
+            model_bytes_per_layer_mib(gguf_path)
+        {
+            config.total_layers = total_layers;
+            let safe_range = compute_safe_layer_range(
+                &config.model_id,
+                total_layers,
+                file_size_bytes,
+                mib_per_layer,
+                config.compute_budget.max_memory_mib,
+                hardware.available_ram_mib,
+                &[],
+                &local_peer_str,
+            );
+            config.layer_range = safe_range;
+            info!(
+                "GGUF '{}' ({} layers, {} MiB/layer) -> claiming safe initial range {}..={}",
+                config.model_id, total_layers, mib_per_layer, safe_range.0, safe_range.1
+            );
+        }
+    }
     let initial_device = if config.compute_budget.effective_uses_gpu(&hardware) {
         "GPU".to_string()
     } else {
@@ -868,6 +979,38 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
                             config.gguf_model_path = gguf_path.map(std::path::PathBuf::from);
                             engine.active_model_id = model_id.clone();
                             engine.gguf_model_path = config.gguf_model_path.clone();
+
+                            if let Some(ref path) = config.gguf_model_path {
+                                if let Some((total_layers, file_size_bytes, mib_per_layer)) =
+                                    model_bytes_per_layer_mib(path)
+                                {
+                                    let peers_list: Vec<PeerAdvertisement> =
+                                        known_peers.values().cloned().collect();
+                                    let safe_range = compute_safe_layer_range(
+                                        &config.model_id,
+                                        total_layers,
+                                        file_size_bytes,
+                                        mib_per_layer,
+                                        config.compute_budget.max_memory_mib,
+                                        hardware.available_ram_mib,
+                                        &peers_list,
+                                        &local_peer_str,
+                                    );
+                                    config.total_layers = total_layers;
+                                    config.layer_range = safe_range;
+                                    engine.stub.total_layers = total_layers;
+                                    engine.stub.hosted_range = safe_range;
+                                    info!(
+                                        "Selected GGUF '{}' ({} layers, {} MiB/layer) -> claiming safe range {}..={}",
+                                        config.model_id,
+                                        total_layers,
+                                        mib_per_layer,
+                                        safe_range.0,
+                                        safe_range.1
+                                    );
+                                }
+                            }
+
                             shard_store = LocalShardStore::new(&config.shard_dir);
                             shard_store.seed_demo_shards(
                                 &config.model_id,
@@ -999,6 +1142,24 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
                                     let _ = reply.send(Err(e));
                                 }
                                 Ok(hops) => {
+                                    // Pre-flight RAM guard for solo local full-model execution
+                                    if hops.len() == 1 {
+                                        if let Some(ref gguf_path) = config.gguf_model_path {
+                                            if let Ok(meta) = std::fs::metadata(gguf_path) {
+                                                if let Err(e) = check_solo_ram_guard(
+                                                    &config.model_id,
+                                                    config.total_layers,
+                                                    meta.len(),
+                                                    hardware.available_ram_mib,
+                                                    &hops[0],
+                                                    &local_peer_str,
+                                                ) {
+                                                    let _ = reply.send(Err(e));
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
                                     let session_id = Uuid::new_v4().to_string();
                                     let started_at = Instant::now();
                                     advance_pipeline(
@@ -1531,6 +1692,75 @@ mod tests {
             accepting_work: true,
             estimated_rtt_ms: Some(1),
         }
+    }
+
+    #[test]
+    fn ram_guard_rejects_oversized_solo_model() {
+        let local = "local-peer";
+        let solo_hop = crate::pipeline::PipelineHop {
+            peer_id: local.to_string(),
+            nickname: "me".to_string(),
+            device_kind: "CPU-Idle".to_string(),
+            start_layer: 0,
+            end_layer: 64,
+        };
+        // 16 GiB model on a 10,000 MiB free RAM machine must be rejected
+        let sixteen_gib = 16u64 * 1024 * 1024 * 1024;
+        let err = check_solo_ram_guard("qwen35:latest", 65, sixteen_gib, 10_000, &solo_hop, local)
+            .expect_err("oversized solo model should be rejected by RAM guard");
+        let msg = err.to_string();
+        assert!(msg.contains("qwen35:latest"));
+        assert!(msg.contains("exceeds available local RAM"));
+        assert!(msg.contains("65 layers"));
+
+        // Small model (400 MiB) on 10,000 MiB RAM is allowed
+        let small = 400u64 * 1024 * 1024;
+        assert!(check_solo_ram_guard("qwen2.5:0.5b", 24, small, 10_000, &solo_hop, local).is_ok());
+
+        // Partial-layer hop is allowed even for large model
+        let partial_hop = crate::pipeline::PipelineHop {
+            peer_id: local.to_string(),
+            nickname: "me".to_string(),
+            device_kind: "CPU-Idle".to_string(),
+            start_layer: 0,
+            end_layer: 15,
+        };
+        assert!(check_solo_ram_guard("qwen35:latest", 65, sixteen_gib, 10_000, &partial_hop, local).is_ok());
+    }
+
+    #[test]
+    fn select_model_caps_layers_for_oversized_model() {
+        let local = "local-peer";
+        let sixteen_gib = 16u64 * 1024 * 1024 * 1024;
+        // 65 layers, 252 MiB/layer, 4096 MiB budget, 10,000 MiB RAM -> max 16 layers (0..=15)
+        let range = compute_safe_layer_range("qwen35:latest", 65, sixteen_gib, 252, 4096, 10_000, &[], local);
+        assert_eq!(range, (0, 15));
+
+        // With peer-a already covering 0..=15, selects least-covered window 16..=31
+        let peer_a = PeerAdvertisement {
+            peer_id: "peer-a".to_string(),
+            nickname: "peer-a".to_string(),
+            swarm_tag: "test-tag".to_string(),
+            model_id: "qwen35:latest".to_string(),
+            start_layer: 0,
+            end_layer: 15,
+            total_layers: 65,
+            device_kind: "CPU-Idle".to_string(),
+            memory_mib: 4096,
+            cpu_threads: 4,
+            cpu_idle_pct: 90,
+            estimated_tps: 10.0,
+            backend: "cpu".to_string(),
+            accepting_work: true,
+            estimated_rtt_ms: Some(1),
+        };
+        let range2 = compute_safe_layer_range("qwen35:latest", 65, sixteen_gib, 252, 4096, 10_000, &[peer_a], local);
+        assert_eq!(range2, (16, 31));
+
+        // Small model (400 MiB) fits within 4096 MiB budget -> claims all layers (0..=23)
+        let small = 400u64 * 1024 * 1024;
+        let full = compute_safe_layer_range("qwen2.5:0.5b", 24, small, 17, 4096, 10_000, &[], local);
+        assert_eq!(full, (0, 23));
     }
 
     #[test]
