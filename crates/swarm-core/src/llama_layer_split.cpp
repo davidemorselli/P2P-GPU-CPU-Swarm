@@ -451,7 +451,17 @@ static bool execute_one_request(
     }
 
     llama_batch batch = llama_batch_get_one(tokens.data(), static_cast<int32_t>(tokens.size()));
+    // Only skip earlier layers `0..start-1` when we won't run a subsequent local
+    // multi-token decode loop (i.e. non-final hops or single-step distributed decode).
+    const bool use_skip_before = ev.do_inject && !ev.inject_name.empty() &&
+                                 (!is_final_hop || is_decode_step || max_tokens <= 1);
+    if (use_skip_before) {
+        setenv("LLAMA_SPLIT_SKIP_BEFORE", ev.inject_name.c_str(), 1);
+    }
     const int32_t rc = llama_decode(ctx, batch);
+    if (use_skip_before) {
+        unsetenv("LLAMA_SPLIT_SKIP_BEFORE");
+    }
     if (ev.inject_failed) {
         err = "Injection failed: " + ev.inject_err;
         return false;
@@ -521,10 +531,12 @@ static bool execute_one_request(
         if (n > 0) {
             output_text.append(piece, static_cast<size_t>(n));
         }
-        llama_token next_tok = tok;
-        llama_batch next_batch = llama_batch_get_one(&next_tok, 1);
-        if (llama_decode(ctx, next_batch) != 0) {
-            break;
+        if (step + 1 < max_tokens) {
+            llama_token next_tok = tok;
+            llama_batch next_batch = llama_batch_get_one(&next_tok, 1);
+            if (llama_decode(ctx, next_batch) != 0) {
+                break;
+            }
         }
     }
 
@@ -594,6 +606,13 @@ int main(int argc, char ** argv) {
 
     llama_log_set(quiet_log, nullptr);
     llama_backend_init();
+
+    // Hint libllama's loader to skip prefetching/faulting inactive layers when running
+    // a partial slice in one-shot mode (leaves normal llama.cpp behavior untouched).
+    if (!args.serve && args.end_layer >= 0 && args.start_layer >= 0 && args.start_layer <= args.end_layer) {
+        setenv("LLAMA_SPLIT_START", std::to_string(args.start_layer).c_str(), 0);
+        setenv("LLAMA_SPLIT_END", std::to_string(args.end_layer).c_str(), 0);
+    }
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = args.ngl;
