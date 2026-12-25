@@ -56,12 +56,36 @@ If your machines are on different networks or behind strict firewalls where rand
 
 ---
 
-## Deploying Model Weights on Workers
+## Using with Ollama (Zero Extra Model Downloads)
 
-- **Automatic Ollama detection:** Install [Ollama](https://ollama.com) and pull the model (e.g., `ollama pull qwen2.5:0.5b` or `ollama pull llama3.2:latest`). `GPU-Swarm` and `swarm-cli` automatically discover local Ollama GGUF blobs in `/usr/share/ollama/.ollama/models` and `~/.ollama/models`.
-- **Layer count reference (`--total`):**
+`GPU-Swarm` and `swarm-cli` **reuse your existing Ollama models directly from disk** — you do **not** need to re-download `.gguf` files, and Ollama's HTTP server does **not** need to stay running during inference (freeing up RAM/CPU).
+
+### 1. Pull a model with Ollama
+```bash
+ollama pull qwen2.5:0.5b       # ~379 MiB, 24 layers
+ollama pull llama3.2:latest    # ~1.9 GiB, 28 layers
+```
+
+### 2. Automatic Discovery
+On startup, `GPU-Swarm` scans both standard Ollama storage paths and parses the manifests automatically:
+- `/usr/share/ollama/.ollama/models` (system-wide Ollama service on Linux)
+- `~/.ollama/models` (per-user Ollama install)
+
+Each manifest digest is validated strictly (`<algo>:<64-hex-chars>`) before opening its blob file.
+
+### 3. Select the model
+- **Desktop GUI:** Open the **Swarm Chat** tab and pick any discovered Ollama model from the dropdown menu (it applies immediately).
+  - *Tip:* In `GPU-Swarm`, the IPC layer allowlists only models discovered from Ollama so arbitrary filesystem paths cannot be passed.
+- **CLI worker:** Use `--total` matching the model's transformer layer count:
   - `qwen2.5:0.5b` → `--total 24`
   - `llama3.2:latest` → `--total 28`
+  ```bash
+  ./start-worker.sh --name worker-1 --auto-layers --total 24
+  ```
+
+### 4. Notes & Permissions
+- **Linux permissions:** Make sure your user can read `/usr/share/ollama/.ollama/models/blobs/` (default on Ubuntu/Linux Mint).
+- **Stopping Ollama to save RAM:** Once a model is pulled, you can stop the Ollama service (`sudo systemctl stop ollama`) when running GPU-Swarm on CPU-only machines so they don't compete for memory.
 - **Auto layer assignment (`--auto-layers`):** waits briefly for DHT discovery, then claims the least-replicated contiguous slice that fits the node's `max_memory_mib` budget and queues BLAKE3-verified shard sync from connected peers.
 
 ### Common `swarm-cli` Flags
