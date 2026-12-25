@@ -445,6 +445,40 @@ impl AdaptiveLlamaEngine {
         let elapsed = started.elapsed().as_millis() as u64;
         Ok((result_bytes, elapsed.max(1)))
     }
+
+    /// Executes a single persistent-KV split-layer decode step (`max_tokens == 0` protocol).
+    ///
+    /// - Keeps the worker's KV cache alive across consecutive steps for per-token
+    ///   distributed generation.
+    /// - Returns a `GSL2` FP16 hidden-state envelope for non-final hops, or the sampled
+    ///   next UTF-8 token piece (empty at EOG) for the final hop.
+    /// - Call [`AdaptiveLlamaEngine::execute_layers`] (or pass a fresh prompt with
+    ///   `max_tokens > 0`) to clear the KV cache for a new session.
+    pub fn execute_decode_step(
+        &self,
+        start_layer: u32,
+        end_layer: u32,
+        payload: &[u8],
+    ) -> Result<(Vec<u8>, u64)> {
+        let helper = self
+            .llama_split_path
+            .as_deref()
+            .filter(|p| p.exists())
+            .ok_or_else(|| anyhow!("llama-layer-split binary not found for decode step"))?;
+        let model = self
+            .gguf_model_path
+            .as_deref()
+            .filter(|p| p.exists())
+            .ok_or_else(|| anyhow!("GGUF model not configured for decode step"))?;
+
+        match self.try_warm_split_layers(helper, model, start_layer, end_layer, 0, payload) {
+            Ok((bytes, elapsed)) => Ok((bytes, elapsed)),
+            Err(WarmWorkerError::ModelError(e)) => Err(e),
+            Err(WarmWorkerError::TransportError) => {
+                Err(anyhow!("Warm split worker transport failed during decode step"))
+            }
+        }
+    }
 }
 
 enum WarmWorkerError {
@@ -785,6 +819,65 @@ mod tests {
         assert!(
             ms2 < ms1,
             "Expected warm 2nd request ({ms2} ms) to be faster than cold 1st request ({ms1} ms)"
+        );
+    }
+
+    #[test]
+    fn split_worker_supports_persistent_kv_per_token_decode_steps() {
+        let models = discover_ollama_gguf_models();
+        let Some(model) = models.iter().find(|m| m.model_id == "qwen2.5:0.5b") else {
+            return;
+        };
+        if find_llama_layer_split().is_none() {
+            return;
+        }
+
+        let hw = HardwareProfile::detect();
+        let mut budget = ComputeBudget::default();
+        budget.max_cpu_threads = 4;
+
+        let engine_a = AdaptiveLlamaEngine::new(
+            StubLlamaEngine::new("peer-a".into(), "A".into(), "CPU-Idle".into(), (0, 11), 24),
+            &hw,
+            &budget,
+            model.model_id.clone(),
+            Some(model.path.clone()),
+        );
+        let engine_b = AdaptiveLlamaEngine::new(
+            StubLlamaEngine::new("peer-b".into(), "B".into(), "CPU-Idle".into(), (12, 23), 24),
+            &hw,
+            &budget,
+            model.model_id.clone(),
+            Some(model.path.clone()),
+        );
+
+        let prompt = b"<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n";
+        let mut next_input: Vec<u8> = prompt.to_vec();
+        let mut generated = String::new();
+
+        for step in 0..8 {
+            let (env, _) = engine_a
+                .execute_decode_step(0, 11, &next_input)
+                .expect("hop A decode step");
+            assert!(
+                is_split_envelope(&env) && &env[..4] == SPLIT_ENVELOPE_MAGIC_V2,
+                "Expected GSL2 FP16 envelope from hop A at step {step}"
+            );
+            let (tok_bytes, _) = engine_b
+                .execute_decode_step(12, 23, &env)
+                .expect("hop B decode step");
+            if tok_bytes.is_empty() {
+                break; // EOG
+            }
+            let piece = String::from_utf8_lossy(&tok_bytes).to_string();
+            generated.push_str(&piece);
+            next_input = tok_bytes;
+        }
+
+        println!("Persistent-KV 2-hop decode generated: {:?}", generated);
+        assert!(
+            generated.contains('4'),
+            "Expected persistent-KV 2-hop per-token decode to contain '4', got: {generated:?}"
         );
     }
 }

@@ -365,6 +365,8 @@ static bool execute_one_request(
     int32_t raw_start_layer,
     int32_t raw_end_layer,
     int32_t raw_max_tokens,
+    bool no_clear,
+    bool & session_active,
     std::vector<uint8_t> & out_bytes,
     std::string & err
 ) {
@@ -383,29 +385,31 @@ static bool execute_one_request(
 
     const bool is_final_hop = (end_layer + 1 >= total_layers);
     const bool has_prev_envelope = is_envelope(in_bytes);
+    // `raw_max_tokens == 0` signals a persistent-KV single-step decode request.
+    const bool is_decode_step = (raw_max_tokens == 0);
 
     Envelope in_env;
     std::string prompt;
     int32_t max_tokens = raw_max_tokens;
     if (has_prev_envelope) {
         if (!decode_envelope(in_bytes, in_env, err)) {
-            err = "Invalid GSL1 input: " + err;
+            err = "Invalid GSL1/GSL2 input: " + err;
             return false;
         }
         prompt = in_env.prompt;
-        if (max_tokens <= 0 && in_env.max_new_tokens > 0) {
+        if (!is_decode_step && max_tokens <= 0 && in_env.max_new_tokens > 0) {
             max_tokens = static_cast<int32_t>(in_env.max_new_tokens);
         }
     } else {
         prompt.assign(reinterpret_cast<const char *>(in_bytes.data()), in_bytes.size());
     }
-    if (max_tokens <= 0) {
+    if (!is_decode_step && max_tokens <= 0) {
         max_tokens = 64;
     }
 
     if (start_layer > 0) {
         if (!has_prev_envelope) {
-            err = "start_layer=" + std::to_string(start_layer) + " requires GSL1 hidden-state input";
+            err = "start_layer=" + std::to_string(start_layer) + " requires GSL1/GSL2 hidden-state input";
             return false;
         }
         ev.do_inject = true;
@@ -417,11 +421,17 @@ static bool execute_one_request(
         ev.extract_name = "l_out-" + std::to_string(end_layer);
     }
 
-    // Clear KV cache completely so warm requests never bleed state from prior prompts.
-    llama_memory_clear(llama_get_memory(ctx), true);
+    // Clear KV cache for fresh prompts so warm requests never bleed state from prior prompts.
+    // Keep KV alive when `is_decode_step` (max_tokens == 0) or `--no-clear` is set.
+    const bool keep_kv = is_decode_step || no_clear;
+    if (!keep_kv) {
+        llama_memory_clear(llama_get_memory(ctx), true);
+        session_active = false;
+    }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
-    std::vector<llama_token> tokens = tokenize_prompt(vocab, prompt, true);
+    const bool add_bos = !session_active;
+    std::vector<llama_token> tokens = tokenize_prompt(vocab, prompt, add_bos);
     if (tokens.empty()) {
         err = "Tokenization produced 0 tokens";
         return false;
@@ -451,6 +461,7 @@ static bool execute_one_request(
         err = "Tensor " + ev.inject_name + " was not encountered during decode";
         return false;
     }
+    session_active = true;
 
     if (!is_final_hop) {
         if (!ev.extract_done) {
@@ -463,7 +474,7 @@ static bool execute_one_request(
         out_env.total_layers = static_cast<uint32_t>(total_layers);
         out_env.n_tokens = ev.extract_n_tokens;
         out_env.n_embd = ev.extract_n_embd > 0 ? ev.extract_n_embd : static_cast<uint32_t>(n_embd);
-        out_env.max_new_tokens = static_cast<uint32_t>(max_tokens);
+        out_env.max_new_tokens = is_decode_step ? 0u : static_cast<uint32_t>(max_tokens);
         out_env.prompt = prompt;
         out_env.activation = std::move(ev.extract_data);
         out_bytes = encode_envelope(out_env);
@@ -476,6 +487,22 @@ static bool execute_one_request(
 
     llama_sampler * smpl = llama_sampler_init_greedy();
     std::string output_text;
+
+    if (is_decode_step) {
+        // Sample exactly 1 next token without advancing KV cache locally;
+        // the caller will feed the returned token back across the distributed pipeline.
+        const llama_token tok = llama_sampler_sample(smpl, ctx, -1);
+        if (!llama_vocab_is_eog(vocab, tok)) {
+            char piece[256];
+            const int32_t n = llama_token_to_piece(vocab, tok, piece, sizeof(piece), 0, true);
+            if (n > 0) {
+                output_text.append(piece, static_cast<size_t>(n));
+            }
+        }
+        llama_sampler_free(smpl);
+        out_bytes.assign(output_text.begin(), output_text.end());
+        return true;
+    }
 
     for (int32_t step = 0; step < max_tokens; ++step) {
         const llama_token tok = llama_sampler_sample(smpl, ctx, -1);
@@ -510,6 +537,7 @@ struct Args {
     int32_t ctx_size = 2048;
     int32_t max_tokens = 64;
     bool serve = false;
+    bool no_clear = false;
 };
 
 static bool parse_args(int argc, char ** argv, Args & args) {
@@ -522,6 +550,7 @@ static bool parse_args(int argc, char ** argv, Args & args) {
         };
         std::string v;
         if (a == "--serve") args.serve = true;
+        else if (a == "--no-clear") args.no_clear = true;
         else if (a == "--model" && next(v)) args.model_path = v;
         else if (a == "--in" && next(v)) args.in_path = v;
         else if (a == "--out" && next(v)) args.out_path = v;
@@ -602,6 +631,7 @@ int main(int argc, char ** argv) {
     }
 
     int exit_code = 0;
+    bool session_active = false;
 
     if (args.serve) {
         std::vector<uint8_t> payload;
@@ -643,6 +673,8 @@ int main(int argc, char ** argv) {
                 static_cast<int32_t>(start_layer),
                 static_cast<int32_t>(end_layer),
                 static_cast<int32_t>(max_tokens),
+                args.no_clear,
+                session_active,
                 out_bytes,
                 err
             );
@@ -686,6 +718,8 @@ int main(int argc, char ** argv) {
                     args.start_layer,
                     args.end_layer,
                     args.max_tokens,
+                    args.no_clear,
+                    session_active,
                     out_bytes,
                     err
                 )) {

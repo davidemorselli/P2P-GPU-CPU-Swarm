@@ -1,4 +1,4 @@
-use crate::config::{ComputeBudget, NodeConfig, SwarmMode};
+use crate::config::{ComputeBudget, NodeConfig, SwarmMode, DEFAULT_SWARM_PORT};
 use crate::hardware::{sample_cpu_idle_pct, HardwareProfile};
 use crate::llama::{discover_ollama_gguf_models, AdaptiveLlamaEngine, LocalGgufModel};
 use crate::pipeline::{plan_pipeline, PipelineEngine, PipelineRunResult, StubLlamaEngine};
@@ -10,10 +10,11 @@ use anyhow::{anyhow, Result};
 use futures::StreamExt;
 use libp2p::kad::{self, QueryResult, Record, RecordKey};
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport};
+use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{autonat, dcutr, identify, mdns, noise, relay, tcp, yamux, Multiaddr, PeerId, StreamProtocol};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -23,6 +24,95 @@ use uuid::Uuid;
 const PEER_TTL: Duration = Duration::from_secs(45);
 const MAX_DIAL_FAILURES: u32 = 2;
 const MIB_PER_LAYER_HEURISTIC: u32 = 128;
+const TAILSCALE_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Parses `tailscale status --json` output and returns `/ip4/<ip>/tcp/<port>` multiaddrs
+/// for online remote peers (skipping `Self`, offline peers, and non-IPv4 addresses).
+pub fn parse_tailscale_status_json(json: &str, port: u16) -> Vec<String> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let self_ips: HashSet<String> = root
+        .get("Self")
+        .and_then(|s| s.get("TailscaleIPs"))
+        .and_then(|arr| arr.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let Some(peers) = root.get("Peer").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+
+    let mut addrs = Vec::new();
+    let mut seen = HashSet::new();
+    for (_key, peer) in peers {
+        let online = peer
+            .get("Online")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !online {
+            continue;
+        }
+        if let Some(ips) = peer.get("TailscaleIPs").and_then(|v| v.as_array()) {
+            for ip_val in ips {
+                let Some(ip_str) = ip_val.as_str() else {
+                    continue;
+                };
+                if self_ips.contains(ip_str) {
+                    continue;
+                }
+                if let Ok(ipv4) = ip_str.parse::<std::net::Ipv4Addr>() {
+                    let addr = format!("/ip4/{ipv4}/tcp/{port}");
+                    if seen.insert(addr.clone()) {
+                        addrs.push(addr);
+                    }
+                }
+            }
+        }
+    }
+    addrs.sort();
+    addrs
+}
+
+/// Discovers online remote peers on the local Tailscale tailnet using `tailscale status --json`.
+/// Returns an empty list silently if Tailscale is not installed or unavailable.
+pub fn discover_tailscale_peers(port: u16) -> Vec<String> {
+    let output = match std::process::Command::new("tailscale")
+        .args(["status", "--json"])
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        _ => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_tailscale_status_json(&text, port)
+}
+
+fn extract_tcp_port(listen_addr: &str) -> u16 {
+    if let Ok(ma) = listen_addr.parse::<Multiaddr>() {
+        for proto in ma.iter() {
+            if let libp2p::multiaddr::Protocol::Tcp(port) = proto {
+                if port > 0 {
+                    return port;
+                }
+            }
+        }
+    }
+    DEFAULT_SWARM_PORT
+}
+
+fn extract_ipv4_str(ma: &Multiaddr) -> Option<String> {
+    for proto in ma.iter() {
+        if let libp2p::multiaddr::Protocol::Ip4(ip) = proto {
+            return Some(ip.to_string());
+        }
+    }
+    None
+}
 
 /// Chooses the contiguous layer window `[start..=end]` that fits `memory_mib`
 /// (using a ~128 MiB/layer heuristic clamped to `1..=total_layers`) and has the
@@ -134,6 +224,7 @@ pub struct GpuSwarmBehaviour {
     pub identify: identify::Behaviour,
     pub mdns: mdns::tokio::Behaviour,
     pub relay_client: relay::client::Behaviour,
+    pub relay_server: Toggle<relay::Behaviour>,
     pub dcutr: dcutr::Behaviour,
     pub autonat: autonat::Behaviour,
     pub inference: request_response::cbor::Behaviour<InferenceRequest, InferenceResponse>,
@@ -380,6 +471,8 @@ struct PendingPipeline {
 pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
     let swarm_tag = config.swarm_mode.swarm_tag();
     let kad_proto_str = format!("/gpu-swarm/kad/{swarm_tag}/1.0.0");
+    let relay_server_enabled = config.relay_server;
+    let discovery_port = extract_tcp_port(&config.listen_addr);
 
     let mut swarm = libp2p::SwarmBuilder::with_new_identity()
         .with_tokio()
@@ -411,6 +504,10 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
 
             let dcutr = dcutr::Behaviour::new(local_peer_id);
             let autonat = autonat::Behaviour::new(local_peer_id, autonat::Config::default());
+            let relay_server = Toggle::from(
+                relay_server_enabled
+                    .then(|| relay::Behaviour::new(local_peer_id, relay::Config::default())),
+            );
 
             let inference =
                 request_response::cbor::Behaviour::<InferenceRequest, InferenceResponse>::new(
@@ -435,6 +532,7 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
                 identify,
                 mdns,
                 relay_client,
+                relay_server,
                 dcutr,
                 autonat,
                 inference,
@@ -448,7 +546,19 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
     let local_peer_str = local_peer_id.to_string();
 
     let listen_addr: Multiaddr = config.listen_addr.parse()?;
-    swarm.listen_on(listen_addr)?;
+    let mut did_fallback_port = listen_addr.to_string().ends_with("/tcp/0");
+    if let Err(e) = swarm.listen_on(listen_addr.clone()) {
+        if !did_fallback_port {
+            warn!("Failed to bind {listen_addr} ({e}); falling back to /ip4/0.0.0.0/tcp/0");
+            swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
+            did_fallback_port = true;
+        } else {
+            return Err(e.into());
+        }
+    }
+    if relay_server_enabled {
+        info!("Relay server mode ENABLED (circuit-relay v2)");
+    }
 
     for addr_str in &config.bootstrap_peers {
         if let Ok(addr) = addr_str.parse::<Multiaddr>() {
@@ -492,15 +602,29 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
     let (tx, mut rx) = mpsc::channel::<SwarmCommand>(64);
     let tx_bg = tx.clone();
     let handle_peer_id = local_peer_str.clone();
+    let (ts_tx, mut ts_rx) = mpsc::channel::<Vec<String>>(4);
+
+    // Kick off initial Tailscale peer discovery immediately without blocking startup
+    {
+        let ts_tx_init = ts_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let addrs = discover_tailscale_peers(discovery_port);
+            if !addrs.is_empty() {
+                let _ = ts_tx_init.try_send(addrs);
+            }
+        });
+    }
 
     tokio::spawn(async move {
         let mut listen_addrs: Vec<String> = Vec::new();
         let mut known_peers: HashMap<String, PeerAdvertisement> = HashMap::new();
         let mut peer_last_seen: HashMap<String, Instant> = HashMap::new();
         let mut dial_failures: HashMap<PeerId, u32> = HashMap::new();
+        let mut connected_peer_ips: HashMap<PeerId, String> = HashMap::new();
         let mut pending_pipelines: HashMap<OutboundRequestId, PendingPipeline> = HashMap::new();
         let mut pending_shards: HashMap<OutboundRequestId, oneshot::Sender<Result<ShardChunkResponse>>> =
             HashMap::new();
+        let mut pending_auto_sync: HashMap<OutboundRequestId, (String, u32, u32)> = HashMap::new();
 
         let make_self_adv = |cfg: &NodeConfig, hw: &HardwareProfile| {
             let uses_gpu = cfg.compute_budget.effective_uses_gpu(hw);
@@ -527,9 +651,37 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
         known_peers.insert(local_peer_str.clone(), make_self_adv(&config, &hardware));
 
         let mut publish_tick = tokio::time::interval(Duration::from_secs(5));
+        let mut tailscale_tick = tokio::time::interval(TAILSCALE_POLL_INTERVAL);
+        tailscale_tick.tick().await; // skip immediate tick; initial discovery already spawned
 
         loop {
             tokio::select! {
+                _ = tailscale_tick.tick() => {
+                    let ts_tx_bg = ts_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let addrs = discover_tailscale_peers(discovery_port);
+                        if !addrs.is_empty() {
+                            let _ = ts_tx_bg.try_send(addrs);
+                        }
+                    });
+                }
+
+                Some(addrs) = ts_rx.recv() => {
+                    let active_ips: HashSet<&str> =
+                        connected_peer_ips.values().map(String::as_str).collect();
+                    for addr_str in addrs {
+                        if let Ok(ma) = addr_str.parse::<Multiaddr>() {
+                            if let Some(ip) = extract_ipv4_str(&ma) {
+                                if active_ips.contains(ip.as_str()) {
+                                    continue;
+                                }
+                            }
+                            info!("Tailscale auto-discovery dialing {ma}");
+                            let _ = swarm.dial(ma);
+                        }
+                    }
+                }
+
                 _ = publish_tick.tick() => {
                     hardware.cpu_idle_pct = sample_cpu_idle_pct();
                     let stale_peers = find_stale_peers(
@@ -699,6 +851,54 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
                                 make_self_adv(&config, &hardware),
                             );
                             let _ = tx_bg.try_send(SwarmCommand::PublishAdvertisement);
+
+                            // Check for missing layers and queue non-blocking shard sync from connected peers
+                            let mut missing_layers = Vec::new();
+                            for layer in assigned.0..=assigned.1 {
+                                if shard_store.get_chunk(&config.model_id, layer, 0).is_none() {
+                                    missing_layers.push(layer);
+                                }
+                            }
+                            if !missing_layers.is_empty() {
+                                info!(
+                                    "Auto-assign missing local shards for {} layers {:?}; checking connected peers",
+                                    config.model_id, missing_layers
+                                );
+                                for layer in missing_layers {
+                                    let provider = peers_list.iter().find(|p| {
+                                        p.peer_id != local_peer_str
+                                            && p.accepting_work
+                                            && p.model_id == config.model_id
+                                            && p.start_layer <= layer
+                                            && layer <= p.end_layer
+                                            && PeerId::from_str(&p.peer_id)
+                                                .map(|pid| swarm.is_connected(&pid))
+                                                .unwrap_or(false)
+                                    });
+                                    if let Some(p) = provider {
+                                        if let Ok(pid) = PeerId::from_str(&p.peer_id) {
+                                            info!(
+                                                "Queuing auto shard sync for {} L{} chunk 0 from {}",
+                                                config.model_id, layer, p.nickname
+                                            );
+                                            let req = ShardChunkRequest {
+                                                swarm_tag: config.swarm_mode.swarm_tag(),
+                                                model_id: config.model_id.clone(),
+                                                layer_index: layer,
+                                                chunk_index: 0,
+                                                expected_hash: String::new(),
+                                            };
+                                            let req_id =
+                                                swarm.behaviour_mut().shards.send_request(&pid, req);
+                                            pending_auto_sync.insert(
+                                                req_id,
+                                                (config.model_id.clone(), layer, 0),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
                             let _ = reply.send(Ok(assigned));
                         }
 
@@ -797,14 +997,33 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
                     match event {
                         SwarmEvent::NewListenAddr { address, .. } => {
                             let full = format!("{address}/p2p/{local_peer_id}");
-                            info!("Listening on {full}");
+                            if relay_server_enabled {
+                                info!("Listening (relay server enabled) on {full}");
+                            } else {
+                                info!("Listening on {full}");
+                            }
                             if !listen_addrs.contains(&full) {
                                 listen_addrs.push(full);
                             }
                         }
 
+                        SwarmEvent::ListenerError { error, .. } => {
+                            warn!("Listener error: {error}");
+                            if listen_addrs.is_empty() && !did_fallback_port {
+                                warn!("Port busy; falling back to /ip4/0.0.0.0/tcp/0");
+                                if let Err(e) = swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse().unwrap()) {
+                                    warn!("Fallback listen_on failed: {e}");
+                                }
+                                did_fallback_port = true;
+                            }
+                        }
+
                         SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
-                            info!("Connected to peer {peer_id} via {}", endpoint.get_remote_address());
+                            let remote_addr = endpoint.get_remote_address();
+                            info!("Connected to peer {peer_id} via {remote_addr}");
+                            if let Some(ip) = extract_ipv4_str(remote_addr) {
+                                connected_peer_ips.insert(peer_id, ip);
+                            }
                             dial_failures.remove(&peer_id);
                             let pid_str = peer_id.to_string();
                             if pid_str != local_peer_str {
@@ -823,6 +1042,7 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
                                 cause
                             );
                             if num_established == 0 {
+                                connected_peer_ips.remove(&peer_id);
                                 info!("Pruning closed peer {peer_id} from known_peers and Kademlia");
                                 prune_peer(
                                     &mut swarm,
@@ -969,6 +1189,34 @@ pub fn spawn_node(mut config: NodeConfig) -> Result<SwarmHandle> {
                             request_response::Message::Response { request_id, response } => {
                                 if let Some(reply) = pending_shards.remove(&request_id) {
                                     let _ = reply.send(Ok(response));
+                                } else if let Some((model_id, layer_index, chunk_index)) =
+                                    pending_auto_sync.remove(&request_id)
+                                {
+                                    if response.ok {
+                                        let actual =
+                                            blake3::hash(&response.data).to_hex().to_string();
+                                        if actual == response.blake3_hex {
+                                            if let Err(e) = shard_store.put_verified_chunk(
+                                                &model_id,
+                                                layer_index,
+                                                chunk_index,
+                                                &response.blake3_hex,
+                                                response.data,
+                                            ) {
+                                                warn!(
+                                                    "Auto shard sync store failed for {model_id} L{layer_index}#{chunk_index}: {e}"
+                                                );
+                                            } else {
+                                                info!(
+                                                    "Auto shard sync verified & stored {model_id} L{layer_index}#{chunk_index}"
+                                                );
+                                            }
+                                        } else {
+                                            warn!(
+                                                "Auto shard sync BLAKE3 mismatch for {model_id} L{layer_index}#{chunk_index}"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         },
@@ -1153,6 +1401,42 @@ mod tests {
     }
 
     #[test]
+    fn parses_tailscale_status_json_peers() {
+        let sample = r#"{
+            "Self": {
+                "HostName": "my-box",
+                "Online": true,
+                "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"]
+            },
+            "Peer": {
+                "nodekey:1": {
+                    "HostName": "online-peer",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"]
+                },
+                "nodekey:2": {
+                    "HostName": "offline-peer",
+                    "Online": false,
+                    "TailscaleIPs": ["100.64.0.3"]
+                },
+                "nodekey:3": {
+                    "HostName": "ipv6-only",
+                    "Online": true,
+                    "TailscaleIPs": ["fd7a:115c:a1e0::4"]
+                },
+                "nodekey:4": {
+                    "HostName": "self-dup",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.0.1"]
+                }
+            }
+        }"#;
+
+        let addrs = parse_tailscale_status_json(sample, DEFAULT_SWARM_PORT);
+        assert_eq!(addrs, vec!["/ip4/100.64.0.2/tcp/41777".to_string()]);
+    }
+
+    #[test]
     fn choose_least_covered_layers_handles_empty_single_and_uneven_swarms() {
         let local = "local-peer";
         let make_peer = |id: &str, start: u32, end: u32, accepting: bool| PeerAdvertisement {
@@ -1275,6 +1559,7 @@ mod tests {
                 ));
                 let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer_id)
                     .expect("mDNS init");
+                let relay_server = Toggle::from(None);
                 let dcutr = dcutr::Behaviour::new(local_peer_id);
                 let autonat = autonat::Behaviour::new(local_peer_id, autonat::Config::default());
                 let inference = request_response::cbor::Behaviour::new(
@@ -1296,6 +1581,7 @@ mod tests {
                     identify,
                     mdns,
                     relay_client,
+                    relay_server,
                     dcutr,
                     autonat,
                     inference,

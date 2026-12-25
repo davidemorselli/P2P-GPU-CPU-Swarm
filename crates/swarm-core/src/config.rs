@@ -126,15 +126,21 @@ impl Default for ComputeBudget {
     }
 }
 
+/// Default fixed TCP port used for P2P swarm listeners and automatic Tailscale discovery.
+pub const DEFAULT_SWARM_PORT: u16 = 41777;
+
 /// Top-level configuration for a GPU-Swarm node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeConfig {
     /// Display nickname shown in the peer table (eMule-style).
     pub nickname: String,
-    /// Listen multiaddr (default: `/ip4/0.0.0.0/tcp/0` for random available port).
+    /// Listen multiaddr (default: `/ip4/0.0.0.0/tcp/41777`).
     pub listen_addr: String,
     /// Optional bootstrap peer multiaddrs to dial on startup.
     pub bootstrap_peers: Vec<String>,
+    /// Whether to run an embedded libp2p circuit-relay v2 server for NAT-restricted peers.
+    #[serde(default)]
+    pub relay_server: bool,
     /// Private vs. public swarm configuration.
     pub swarm_mode: SwarmMode,
     /// Adaptive GPU / CPU-idle sharing limits.
@@ -156,8 +162,9 @@ impl Default for NodeConfig {
         let hw = HardwareProfile::detect();
         Self {
             nickname: "peer-node".to_string(),
-            listen_addr: "/ip4/0.0.0.0/tcp/0".to_string(),
+            listen_addr: format!("/ip4/0.0.0.0/tcp/{DEFAULT_SWARM_PORT}"),
             bootstrap_peers: Vec::new(),
+            relay_server: false,
             swarm_mode: SwarmMode::default(),
             compute_budget: ComputeBudget::from_hardware(&hw),
             model_id: "demo-llama-3-8b-q4".to_string(),

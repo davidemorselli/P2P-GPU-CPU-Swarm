@@ -60,6 +60,15 @@ async fn main() -> Result<()> {
                 cfg.bootstrap_peers.push(args[i + 1].clone());
                 i += 2;
             }
+            "--port" if i + 1 < args.len() => {
+                let port: u16 = args[i + 1].parse()?;
+                cfg.listen_addr = format!("/ip4/0.0.0.0/tcp/{port}");
+                i += 2;
+            }
+            "--relay-server" => {
+                cfg.relay_server = true;
+                i += 1;
+            }
             "--prompt" if i + 1 < args.len() => {
                 prompt = Some(args[i + 1].clone());
                 i += 2;

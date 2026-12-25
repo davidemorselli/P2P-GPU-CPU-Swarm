@@ -20,6 +20,58 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
 
 let latestBudget = null;
 let latestSnap = null;
+let chatHistory = [];
+let activeElapsedTimer = null;
+let activeRevealTimer = null;
+const MAX_HISTORY_MESSAGES = 10;
+
+function buildPromptWithHistory(prompt) {
+  const recent = chatHistory.slice(-MAX_HISTORY_MESSAGES);
+  if (recent.length === 0) return prompt;
+  const lines = recent.map((m) =>
+    m.role === "user" ? `User: ${m.content}` : `Assistant: ${m.content}`
+  );
+  lines.push(`User: ${prompt}`);
+  lines.push("Assistant:");
+  return lines.join("\n");
+}
+
+function stopChatTimers() {
+  if (activeElapsedTimer) {
+    clearInterval(activeElapsedTimer);
+    activeElapsedTimer = null;
+  }
+  if (activeRevealTimer) {
+    clearInterval(activeRevealTimer);
+    activeRevealTimer = null;
+  }
+}
+
+function revealTextProgressively(el, text, scrollContainer) {
+  if (activeRevealTimer) {
+    clearInterval(activeRevealTimer);
+    activeRevealTimer = null;
+  }
+  const tokens = text ? text.match(/\S+\s*|\s+/g) || [text] : [];
+  if (tokens.length <= 1) {
+    el.textContent = text || "";
+    scrollContainer.scrollTop = scrollContainer.scrollHeight;
+    return;
+  }
+  const chunkSize = Math.max(1, Math.ceil(tokens.length / 120));
+  let idx = 0;
+  el.textContent = "";
+  activeRevealTimer = setInterval(() => {
+    const nextIdx = Math.min(idx + chunkSize, tokens.length);
+    el.textContent += tokens.slice(idx, nextIdx).join("");
+    idx = nextIdx;
+    scrollContainer.scrollTop = scrollContainer.scrollHeight;
+    if (idx >= tokens.length) {
+      clearInterval(activeRevealTimer);
+      activeRevealTimer = null;
+    }
+  }, 20);
+}
 
 async function refreshSnapshot() {
   try {
@@ -211,6 +263,16 @@ document.getElementById("save-compute-btn").addEventListener("click", async () =
   }
 });
 
+document.getElementById("clear-chat-btn").addEventListener("click", () => {
+  stopChatTimers();
+  chatHistory = [];
+  const log = document.getElementById("chat-log");
+  log.innerHTML =
+    `<div class="chat-msg system">` +
+    `Chat history cleared. Send a prompt to execute a multi-hop pipeline across active GPU / CPU-idle peers.` +
+    `</div>`;
+});
+
 document.getElementById("chat-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const input = document.getElementById("chat-input");
@@ -227,13 +289,31 @@ document.getElementById("chat-form").addEventListener("submit", async (e) => {
   const thinkingDiv = document.createElement("div");
   thinkingDiv.className = "chat-msg system";
   const activeModel = (latestSnap && latestSnap.model_id) || "swarm";
-  thinkingDiv.textContent = `Generating with ${activeModel}...`;
+  thinkingDiv.textContent = `Generating with ${activeModel}... (0.0s)`;
   log.appendChild(thinkingDiv);
   log.scrollTop = log.scrollHeight;
 
+  if (activeElapsedTimer) {
+    clearInterval(activeElapsedTimer);
+    activeElapsedTimer = null;
+  }
+  const startedAt = Date.now();
+  activeElapsedTimer = setInterval(() => {
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    thinkingDiv.textContent = `Generating with ${activeModel}... (${elapsedSec}s)`;
+  }, 100);
+
+  const promptWithHistory = buildPromptWithHistory(prompt);
+
   try {
-    const res = await invokeBackend("send_chat_prompt", { prompt });
+    const res = await invokeBackend("send_chat_prompt", { prompt: promptWithHistory });
+    if (activeElapsedTimer) {
+      clearInterval(activeElapsedTimer);
+      activeElapsedTimer = null;
+    }
     thinkingDiv.remove();
+    chatHistory.push({ role: "user", content: prompt });
+    chatHistory.push({ role: "assistant", content: res.response_text || "" });
     const botDiv = document.createElement("div");
     botDiv.className = "chat-msg assistant";
     const hopSummary = res.hops
@@ -241,10 +321,14 @@ document.getElementById("chat-form").addEventListener("submit", async (e) => {
       .join(" → ");
     botDiv.innerHTML = `<div class="hop-meta">Model: ${res.model_id} · Route: ${hopSummary} · ${res.total_ms} ms</div>`;
     const body = document.createElement("div");
-    body.textContent = res.response_text;
     botDiv.appendChild(body);
     log.appendChild(botDiv);
+    revealTextProgressively(body, res.response_text || "", log);
   } catch (err) {
+    if (activeElapsedTimer) {
+      clearInterval(activeElapsedTimer);
+      activeElapsedTimer = null;
+    }
     thinkingDiv.remove();
     const errDiv = document.createElement("div");
     errDiv.className = "chat-msg system";
