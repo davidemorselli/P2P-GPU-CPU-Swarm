@@ -498,5 +498,43 @@ document.getElementById("sync-shard-btn").addEventListener("click", async () => 
   }
 });
 
+async function syncAutostartStatus() {
+  const checkbox = document.getElementById("autostart-enabled");
+  const status = document.getElementById("autostart-status");
+  if (!checkbox) return;
+  try {
+    const installed = await invokeBackend("get_autostart_status");
+    checkbox.checked = Boolean(installed);
+    if (status && installed) {
+      status.textContent = "Background auto-start is enabled.";
+    }
+  } catch (err) {
+    if (status) {
+      status.textContent = `Could not check auto-start status: ${err}`;
+    }
+  }
+}
+
+const autostartCheckbox = document.getElementById("autostart-enabled");
+if (autostartCheckbox) {
+  autostartCheckbox.addEventListener("change", async (e) => {
+    const enabled = Boolean(e.target.checked);
+    const status = document.getElementById("autostart-status");
+    if (status) status.textContent = enabled ? "Enabling auto-start..." : "Disabling auto-start...";
+    try {
+      const msg = await invokeBackend("set_autostart_enabled", { enabled });
+      if (status) {
+        status.textContent = msg || (enabled ? "Auto-start enabled." : "Auto-start disabled.");
+      }
+    } catch (err) {
+      e.target.checked = !enabled;
+      if (status) {
+        status.textContent = `Error: ${err}`;
+      }
+    }
+  });
+}
+
+syncAutostartStatus();
 refreshSnapshot();
 setInterval(refreshSnapshot, 3000);

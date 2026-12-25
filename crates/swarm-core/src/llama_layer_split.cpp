@@ -597,6 +597,10 @@ int main(int argc, char ** argv) {
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = args.ngl;
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    mparams.lazy_mode = LLAMA_LAZY_MODE_ON;
+    mparams.check_tensors = false;
+    mparams.use_extra_bufts = false; // avoid repacking unused layers into heap RAM
     mparams.progress_callback = quiet_progress;
 
     llama_model * model = llama_model_load_from_file(args.model_path.c_str(), mparams);

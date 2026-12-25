@@ -16,6 +16,10 @@ Pre-built packages are available on the [Releases page](https://github.com/david
 | **Linux Self-Contained Worker** (Ubuntu 20.04+ / x86_64) | `gpu-swarm-worker-linux-x86_64-v0.1.1.tar.gz` | Includes static `swarm-cli`, `llama-layer-split`, shared libs, and `start-worker.sh` |
 | **Windows Desktop** (Windows 10/11) | `GPU-Swarm_0.1.1_x64-setup.exe` | NSIS installer (unsigned; SmartScreen may prompt) |
 | **Windows CLI Worker** | `swarm-cli-v0.1.1.exe` | Headless P2P worker |
+| **macOS Desktop** (macOS 12+ / Apple Silicon & Intel) | `GPU-Swarm_*.dmg` (built via GitHub Actions) | Native `.dmg` bundle; drag to Applications, then run `--install-service` if you want a headless login worker |
+| **macOS CLI Worker** (Apple Silicon & Intel) | `swarm-cli-macos-{arm64,x64}.tar.gz` (built via GitHub Actions) | Headless P2P worker (`launchd` auto-start supported) |
+
+> **macOS:** Native `arm64` and `x64` `.dmg` bundles and `swarm-cli` tarballs are built automatically by the **Release** GitHub Actions workflow (`.github/workflows/release.yml`) on every `v*` tag push and manual `workflow_dispatch`. If the app is unsigned, macOS Gatekeeper may require right-click → **Open** on first launch. To run a headless worker automatically on login, extract `swarm-cli` and run `./swarm-cli --install-service --auto-layers --total 24`.
 
 ---
 
@@ -103,6 +107,32 @@ Each manifest digest is validated strictly (`<algo>:<64-hex-chars>`) before open
 | `--relay-server` | Act as a `libp2p` circuit relay server |
 | `--dial <MULTIADDR>` | Bootstrap peer address to dial on startup |
 | `--prompt "<TEXT>"` | Run a prompt through the pipeline after discovery |
+| `--install-service` | Register the node to auto-start in the background on login (forwards node flags) |
+| `--uninstall-service` | Remove the background auto-start service |
+| `--service-status` | Print whether the background auto-start service is installed |
+
+---
+
+## Background Auto-Start
+
+`swarm-cli` (and the Desktop GUI toggle under **Compute**) can register a per-user background service so your node rejoins the swarm automatically at login — no admin/root privileges required:
+
+```bash
+# Install with your preferred worker flags
+./swarm-cli --install-service --name my-node --auto-layers --total 24
+
+# Check installation status
+./swarm-cli --service-status
+
+# Remove the background service
+./swarm-cli --uninstall-service
+```
+
+| Platform | Mechanism | Location / Key |
+| :--- | :--- | :--- |
+| **Linux** | `systemd --user` | `~/.config/systemd/user/gpu-swarm.service` (enabled via `systemctl --user enable --now`) |
+| **macOS** | `launchd` LaunchAgent | `~/Library/LaunchAgents/dev.gpuswarm.node.plist` (label `dev.gpuswarm.node`, logs at `~/Library/Logs/gpu-swarm.log`) |
+| **Windows** | Registry Run key | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `"GPU-Swarm"` |
 
 ---
 

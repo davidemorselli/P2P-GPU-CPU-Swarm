@@ -23,7 +23,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["deb", "appimage", "nsis"],
+    "targets": ["deb", "appimage", "nsis", "dmg"],
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    },
     "publisher": "GPU-Swarm",
     "category": "Utility",
     "shortDescription": "Peer-to-peer distributed LLM inference across GPU and idle CPU nodes",

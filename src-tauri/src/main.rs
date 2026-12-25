@@ -103,6 +103,21 @@ async fn send_chat_prompt(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn get_autostart_status() -> bool {
+    swarm_core::autostart::is_background_service_installed()
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<String, String> {
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        swarm_core::autostart::install_background_service(&exe, &[]).map_err(|e| e.to_string())
+    } else {
+        swarm_core::autostart::uninstall_background_service().map_err(|e| e.to_string())
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -137,6 +152,8 @@ fn main() {
             select_model,
             sync_layer_from_peer,
             send_chat_prompt,
+            get_autostart_status,
+            set_autostart_enabled,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GPU-Swarm desktop app");

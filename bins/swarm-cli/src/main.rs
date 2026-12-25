@@ -1,7 +1,10 @@
 use anyhow::Result;
 use std::env;
 use std::time::Duration;
-use swarm_core::{spawn_node, ComputeMode, NodeConfig, SwarmMode};
+use swarm_core::{
+    install_background_service, is_background_service_installed, spawn_node,
+    uninstall_background_service, ComputeMode, NodeConfig, SwarmMode,
+};
 use tracing::info;
 
 #[tokio::main]
@@ -13,6 +16,39 @@ async fn main() -> Result<()> {
         .init();
 
     let args: Vec<String> = env::args().collect();
+
+    if args.iter().any(|a| a == "--service-status") {
+        let installed = is_background_service_installed();
+        println!(
+            "Background service status: {}",
+            if installed { "installed" } else { "not installed" }
+        );
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--uninstall-service") {
+        let msg = uninstall_background_service()?;
+        println!("{msg}");
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--install-service") {
+        let exe = env::current_exe()?;
+        let service_args: Vec<String> = args
+            .iter()
+            .skip(1)
+            .filter(|a| {
+                a.as_str() != "--install-service"
+                    && a.as_str() != "--uninstall-service"
+                    && a.as_str() != "--service-status"
+            })
+            .cloned()
+            .collect();
+        let msg = install_background_service(&exe, &service_args)?;
+        println!("{msg}");
+        return Ok(());
+    }
+
     let mut cfg = NodeConfig::default();
     let mut prompt: Option<String> = None;
     let mut auto_layers = false;

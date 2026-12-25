@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build swarm-cli (${{ matrix.target }})
+        run: |
+          cargo build --release --locked -p swarm-cli --target ${{ matrix.target }}
+          tar -czf "swarm-cli-macos-${{ matrix.arch }}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" swarm-cli
+
+      - name: Build GPU-Swarm Desktop (.dmg)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          releaseName: "GPU-Swarm ${{ github.ref_name }}"
+          releaseBody: "See the assets below to download GPU-Swarm for your platform."
+          releaseDraft: false
+          prerelease: false
+          args: --target ${{ matrix.target }} --bundles dmg
+
+      - name: Upload swarm-cli artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: swarm-cli-macos-${{ matrix.arch }}
+          path: swarm-cli-macos-${{ matrix.arch }}.tar.gz
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-swarm-desktop-macos-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+
+      - name: Attach swarm-cli to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.ref_name }}" "swarm-cli-macos-${{ matrix.arch }}.tar.gz" --clobber
+
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential curl wget file pkg-config libssl-dev musl-tools \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build static swarm-cli (x86_64-unknown-linux-musl)
+        run: |
+          cargo build --release --locked -p swarm-cli --target x86_64-unknown-linux-musl
+          tar -czf swarm-cli-linux-x86_64.tar.gz \
+            -C target/x86_64-unknown-linux-musl/release swarm-cli
+
+      - name: Build GPU-Swarm Desktop (.deb)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          releaseName: "GPU-Swarm ${{ github.ref_name }}"
+          releaseBody: "See the assets below to download GPU-Swarm for your platform."
+          releaseDraft: false
+          prerelease: false
+          args: --bundles deb
+
+      - name: Upload swarm-cli artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: swarm-cli-linux-x86_64
+          path: swarm-cli-linux-x86_64.tar.gz
+
+      - name: Upload Linux deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-swarm-desktop-linux-x86_64
+          path: target/release/bundle/deb/*.deb
+
+      - name: Attach swarm-cli to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.ref_name }}" swarm-cli-linux-x86_64.tar.gz --clobber
+
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build swarm-cli.exe
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p swarm-cli
+          Copy-Item target/release/swarm-cli.exe swarm-cli-windows-x86_64.exe
+
+      - name: Build GPU-Swarm Desktop (NSIS)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          releaseName: "GPU-Swarm ${{ github.ref_name }}"
+          releaseBody: "See the assets below to download GPU-Swarm for your platform."
+          releaseDraft: false
+          prerelease: false
+          args: --bundles nsis
+
+      - name: Upload swarm-cli artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: swarm-cli-windows-x86_64
+          path: swarm-cli-windows-x86_64.exe
+
+      - name: Upload Windows NSIS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-swarm-desktop-windows-x64
+          path: target/release/bundle/nsis/*-setup.exe
+
+      - name: Attach swarm-cli to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          gh release upload "${{ github.ref_name }}" swarm-cli-windows-x86_64.exe --clobber

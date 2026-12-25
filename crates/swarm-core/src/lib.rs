@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod config;
 pub mod gguf_slicer;
 pub mod hardware;
@@ -7,6 +8,9 @@ pub mod pipeline;
 pub mod protocol;
 pub mod shards;
 
+pub use autostart::{
+    install_background_service, is_background_service_installed, uninstall_background_service,
+};
 pub use config::{ComputeBudget, ComputeMode, NodeConfig, SwarmMode};
 pub use gguf_slicer::{
     parse_gguf_file, slice_layers_into_store, GgufFileInfo, GgufLayerSummary, GgufTensorInfo,
