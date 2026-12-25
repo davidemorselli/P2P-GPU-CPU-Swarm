@@ -1,0 +1,7 @@
+target/
+.gpu-swarm-shards/
+*.gguf
+*.deb
+*.exe
+*.tar.gz
+.DS_Store

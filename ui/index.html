@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GPU-Swarm</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-dot"></div>
+          <div>
+            <h1>GPU-Swarm</h1>
+            <span class="subtitle">Adaptive GPU / CPU P2P</span>
+          </div>
+        </div>
+
+        <nav class="nav">
+          <button class="nav-btn active" data-tab="swarm">Swarm &amp; Peers</button>
+          <button class="nav-btn" data-tab="chat">Swarm Chat</button>
+          <button class="nav-btn" data-tab="shards">Model Shards</button>
+          <button class="nav-btn" data-tab="compute">Compute Sharing</button>
+        </nav>
+
+        <div class="node-card">
+          <div class="pill-row">
+            <span class="pill" id="swarm-mode-pill">Private Swarm</span>
+            <span class="pill device" id="device-pill">CPU-Idle</span>
+          </div>
+          <div class="kv">
+            <span>Peer ID</span>
+            <code id="local-peer-id">...</code>
+          </div>
+          <div class="kv">
+            <span>Live CPU Idle</span>
+            <strong id="sidebar-cpu-idle">--%</strong>
+          </div>
+          <div class="kv">
+            <span>Model &amp; Layers</span>
+            <strong id="model-id">demo-llama-3-8b-q4</strong>
+            <span id="layer-range">0..31</span>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <div id="public-warning" class="warning-banner hidden">
+          Public Swarm Active: transport is encrypted via libp2p Noise, but entry peers see your prompt and exit peers see the generated output. Do not send sensitive data.
+        </div>
+
+        <!-- TAB: SWARM & PEERS -->
+        <section id="tab-swarm" class="tab-panel active">
+          <header class="panel-header">
+            <div>
+              <h2>Swarm &amp; Peers</h2>
+              <p class="muted">Serverless Kademlia DHT + adaptive GPU / CPU-idle routing</p>
+            </div>
+            <div class="dial-box">
+              <input id="dial-input" type="text" placeholder="/ip4/127.0.0.1/tcp/.../p2p/..." />
+              <button id="dial-btn" class="primary">Connect Peer</button>
+              <span id="dial-status" class="muted"></span>
+            </div>
+          </header>
+
+          <div class="card">
+            <h3>Swarm Network Mode (Private / Public)</h3>
+            <div class="dial-box" style="flex-wrap: wrap;">
+              <select id="swarm-mode-select">
+                <option value="private">Private Swarm (Invite Key)</option>
+                <option value="public">Public Swarm (Open)</option>
+              </select>
+              <input id="swarm-key-input" type="text" value="local-dev-swarm" placeholder="Private swarm invite key..." />
+              <button id="switch-swarm-btn" class="primary">Apply Swarm</button>
+              <span id="swarm-switch-status" class="muted"></span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Listening Multiaddrs</h3>
+            <div id="listen-addrs" class="mono-list">Waiting for libp2p listener...</div>
+          </div>
+
+          <div class="card">
+            <h3>Discovered Peers (<span id="peer-count">0</span>)</h3>
+            <table class="peer-table">
+              <thead>
+                <tr>
+                  <th>Nickname / ID</th>
+                  <th>Model</th>
+                  <th>Device</th>
+                  <th>Layers</th>
+                  <th>Coverage</th>
+                  <th>Memory</th>
+                  <th>Est. Speed</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="peer-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- TAB: CHAT -->
+        <section id="tab-chat" class="tab-panel">
+          <header class="panel-header">
+            <div>
+              <h2>Distributed Swarm Chat</h2>
+              <p class="muted" id="chat-engine-subtitle">Activations are pipelined across GPU and idle-CPU peers</p>
+            </div>
+            <div class="dial-box">
+              <select id="model-select"></select>
+              <button id="apply-model-btn" class="primary">Use Model</button>
+            </div>
+          </header>
+
+          <div id="chat-log" class="chat-log">
+            <div class="chat-msg system">
+              Ready. Send a prompt to execute a multi-hop pipeline across active GPU / CPU-idle peers.
+            </div>
+          </div>
+
+          <form id="chat-form" class="chat-form">
+            <input id="chat-input" type="text" placeholder="Ask the swarm anything..." autocomplete="off" />
+            <button type="submit" class="primary">Send</button>
+          </form>
+        </section>
+
+        <!-- TAB: MODEL SHARDS -->
+        <section id="tab-shards" class="tab-panel">
+          <header class="panel-header">
+            <div>
+              <h2>P2P Model Shards</h2>
+              <p class="muted">BitTorrent-style BLAKE3 content-addressed layer chunks</p>
+            </div>
+            <div class="dial-box">
+              <select id="sync-peer-select"></select>
+              <input id="sync-layer-input" type="text" value="0" style="min-width:72px;width:72px;" placeholder="Layer" />
+              <button id="sync-shard-btn" class="primary">Pull Layer (BLAKE3)</button>
+            </div>
+          </header>
+          <div id="shard-sync-status" class="muted"></div>
+          <div class="card">
+            <div id="shards-list" class="shards-grid"></div>
+          </div>
+        </section>
+
+        <!-- TAB: COMPUTE SHARING (GPU / IDLE CPU) -->
+        <section id="tab-compute" class="tab-panel">
+          <header class="panel-header">
+            <div>
+              <h2>Adaptive Compute Sharing (GPU / Idle CPU)</h2>
+              <p class="muted">Automatically uses dedicated GPU when present, or spare idle CPU cycles without slowing your PC</p>
+            </div>
+          </header>
+
+          <div class="card hw-banner" id="hw-summary">
+            Detecting local GPU and CPU resources...
+          </div>
+
+          <div class="card form-stack">
+            <label class="toggle-row">
+              <span>Share compute with the swarm</span>
+              <input id="sharing-enabled" type="checkbox" checked />
+            </label>
+
+            <label class="slider-row">
+              <span>Compute Mode</span>
+              <select id="compute-mode">
+                <option value="auto">Auto (GPU if available, otherwise Idle CPU)</option>
+                <option value="cpu_idle_only">CPU Idle Only (use spare CPU cores + RAM)</option>
+                <option value="gpu_only">GPU Only (require dedicated GPU)</option>
+                <option value="hybrid">Hybrid (GPU VRAM + Idle CPU offload)</option>
+              </select>
+            </label>
+
+            <label class="slider-row">
+              <span>Max Memory Budget (VRAM / RAM): <strong id="mem-val">2048 MiB</strong></span>
+              <input id="mem-slider" type="range" min="1024" max="24576" step="512" value="2048" />
+            </label>
+
+            <label class="slider-row">
+              <span>Max CPU Threads (CPU-Idle / Hybrid): <strong id="threads-val">2 threads</strong></span>
+              <input id="threads-slider" type="range" min="1" max="16" step="1" value="2" />
+            </label>
+
+            <label class="slider-row">
+              <span>Pause CPU sharing if system idle drops below: <strong id="idle-floor-val">35%</strong></span>
+              <input id="idle-floor-slider" type="range" min="10" max="90" step="5" value="35" />
+            </label>
+
+            <div>
+              <button id="save-compute-btn" class="primary">Apply &amp; Broadcast to DHT</button>
+              <span id="compute-save-status" class="muted"></span>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>

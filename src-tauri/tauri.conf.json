@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "GPU-Swarm",
+  "version": "0.1.0",
+  "identifier": "dev.gpuswarm.desktop",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "GPU-Swarm — P2P Distributed LLM Inference",
+        "width": 1120,
+        "height": 740,
+        "minWidth": 860,
+        "minHeight": 580
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "appimage", "nsis"],
+    "publisher": "GPU-Swarm",
+    "category": "Utility",
+    "shortDescription": "Peer-to-peer distributed LLM inference across GPU and idle CPU nodes",
+    "longDescription": "GPU-Swarm is a decentralized peer-to-peer application inspired by BitTorrent and eMule for sharing GPU and idle CPU compute to run quantized LLM models.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}
